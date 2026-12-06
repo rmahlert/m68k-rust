@@ -1,0 +1,199 @@
+diff --git a/llvm/include/llvm/TargetParser/M68kTargetParser.h b/llvm/include/llvm/TargetParser/M68kTargetParser.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7417d245bcdd54a52c95bb958a2c9e2de611481f
+--- /dev/null
++++ b/llvm/include/llvm/TargetParser/M68kTargetParser.h
+@@ -0,0 +1,34 @@
++//===-- M68kTargetParser.h - M68k target conventions ------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_TARGETPARSER_M68KTARGETPARSER_H
++#define LLVM_TARGETPARSER_M68KTARGETPARSER_H
++
++#include "llvm/TargetParser/Triple.h"
++
++namespace llvm::M68k {
++
++// Keep private vendor/OS/environment spellings out even if Triple parses
++// them as Unknown and defaults the object format to ELF. Accept the short
++// spellings as well as the normalized ones passed by llc and llvm-mc.
++inline bool usesBareELFFrameColumns(const Triple &TT) {
++  if (TT.getArch() != Triple::m68k || !TT.isOSBinFormatELF())
++    return false;
++  StringRef S = TT.getTriple();
++  return S == "m68k" || S == "m68k-unknown-unknown" ||
++         S == "m68k-unknown-elf" || S == "m68k-unknown-unknown-elf" ||
++         S == "m68k-none-elf" || S == "m68k-unknown-none-elf";
++}
++
++inline bool usesGNUFrameColumns(const Triple &TT) {
++  return TT.isOSLinux() || usesBareELFFrameColumns(TT);
++}
++
++} // namespace llvm::M68k
++
++#endif // LLVM_TARGETPARSER_M68KTARGETPARSER_H
+diff --git a/llvm/lib/MC/MCDwarf.cpp b/llvm/lib/MC/MCDwarf.cpp
+index 37ec324cdc499b6d0aa8f36f3532124181370ae0..f2fd650c166e5afeffbb10e640625c254c4348ee 100644
+--- a/llvm/lib/MC/MCDwarf.cpp
++++ b/llvm/lib/MC/MCDwarf.cpp
+@@ -32,6 +32,7 @@
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/SourceMgr.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "llvm/TargetParser/M68kTargetParser.h"
+ #include <cassert>
+ #include <cstdint>
+ #include <optional>
+@@ -1394,11 +1395,18 @@ class FrameEmitterImpl {
+   int64_t CFAOffset = 0;
+   int64_t InitialCFAOffset = 0;
+   bool IsEH;
++  // GNU m68k uses one CFI column space for both sections. Bare ELF keeps
++  // a different register map for ordinary debug locations (FP6 is 24).
++  // This decision must not change the section's format or augmentation.
++  bool UseEHRegNumbers;
+   MCObjectStreamer &Streamer;
+ 
+ public:
+   FrameEmitterImpl(bool IsEH, MCObjectStreamer &Streamer)
+-      : IsEH(IsEH), Streamer(Streamer) {}
++      : IsEH(IsEH),
++        UseEHRegNumbers(IsEH || M68k::usesBareELFFrameColumns(
++                                    Streamer.getContext().getTargetTriple())),
++        Streamer(Streamer) {}
+ 
+   /// Emit the unwind information in a compact way.
+   void EmitCompactUnwind(const MCDwarfFrameInfo &frame);
+@@ -1435,7 +1443,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+   case MCCFIInstruction::OpRegister: {
+     unsigned Reg1 = Instr.getRegister();
+     unsigned Reg2 = Instr.getRegister2();
+-    if (!IsEH) {
++    if (!UseEHRegNumbers) {
+       Reg1 = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg1);
+       Reg2 = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg2);
+     }
+@@ -1480,7 +1488,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+   }
+   case MCCFIInstruction::OpDefCfa: {
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+     Streamer.emitInt8(dwarf::DW_CFA_def_cfa);
+     Streamer.emitULEB128IntValue(Reg);
+@@ -1491,7 +1499,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+   }
+   case MCCFIInstruction::OpDefCfaRegister: {
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+     Streamer.emitInt8(dwarf::DW_CFA_def_cfa_register);
+     Streamer.emitULEB128IntValue(Reg);
+@@ -1501,7 +1509,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+   // TODO: Implement `_sf` variants if/when they need to be emitted.
+   case MCCFIInstruction::OpLLVMDefAspaceCfa: {
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+     Streamer.emitIntValue(dwarf::DW_CFA_LLVM_def_aspace_cfa, 1);
+     Streamer.emitULEB128IntValue(Reg);
+@@ -1517,7 +1525,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+       Instr.getOperation() == MCCFIInstruction::OpRelOffset;
+ 
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+ 
+     int64_t Offset = Instr.getOffset();
+@@ -1553,7 +1561,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+   }
+   case MCCFIInstruction::OpRestore: {
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+     if (Reg < 64) {
+       Streamer.emitInt8(dwarf::DW_CFA_restore | Reg);
+@@ -1577,7 +1585,7 @@ void FrameEmitterImpl::emitCFIInstruction(const MCCFIInstruction &Instr) {
+     return;
+   case MCCFIInstruction::OpValOffset: {
+     unsigned Reg = Instr.getRegister();
+-    if (!IsEH)
++    if (!UseEHRegNumbers)
+       Reg = MRI->getDwarfRegNumFromDwarfEHRegNum(Reg);
+ 
+     int Offset = Instr.getOffset();
+@@ -1941,7 +1949,7 @@ const MCSymbol &FrameEmitterImpl::EmitCIE(const MCDwarfFrameInfo &Frame) {
+   // Return Address Register
+   unsigned RAReg = Frame.RAReg;
+   if (RAReg == static_cast<unsigned>(INT_MAX))
+-    RAReg = MRI->getDwarfRegNum(MRI->getRARegister(), IsEH);
++    RAReg = MRI->getDwarfRegNum(MRI->getRARegister(), UseEHRegNumbers);
+ 
+   if (CIEVersion == 1) {
+     assert(RAReg <= 255 &&
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 6e9d25f808d7a2f86f89dfb6496bdb6402041994..b4f2f30a73160d0a09f0d3f04391fec27dbe7587 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -28,6 +28,7 @@
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "llvm/TargetParser/M68kTargetParser.h"
+ 
+ #define GET_REGINFO_TARGET_DESC
+ #include "M68kGenRegisterInfo.inc"
+@@ -44,9 +45,13 @@ static cl::opt<bool> EnableBasePointer(
+ void M68kRegisterInfo::anchor() {}
+ 
+ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
+-    : M68kGenRegisterInfo(ST.getTargetTriple().isOSLinux() ? M68k::PC : M68k::A0,
+-                          ST.getTargetTriple().isOSLinux(),
+-                          ST.getTargetTriple().isOSLinux(), M68k::PC),
++    : M68kGenRegisterInfo(M68k::usesGNUFrameColumns(ST.getTargetTriple())
++                              ? M68k::PC
++                              : M68k::A0,
++                          /*DwarfFlavour=*/ST.getTargetTriple().isOSLinux(),
++                          /*EHFlavour=*/M68k::usesGNUFrameColumns(
++                              ST.getTargetTriple()),
++                          M68k::PC),
+       Subtarget(ST) {
+   StackPtr = M68k::SP;
+   FramePtr = M68k::A6;
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+index 6b95a316ae4a34e3ab0e566ad7cce842552045bd..0ad8dec47adb21705177d9306f7683afbeb3808d 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+@@ -27,6 +27,7 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/FormattedStream.h"
++#include "llvm/TargetParser/M68kTargetParser.h"
+ 
+ using namespace llvm;
+ 
+@@ -53,9 +54,10 @@ static MCInstrInfo *createM68kMCInstrInfo() {
+ 
+ static MCRegisterInfo *createM68kMCRegisterInfo(const Triple &TT) {
+   MCRegisterInfo *X = new MCRegisterInfo();
+-  const bool LinuxCFI = TT.isOSLinux();
+-  InitM68kMCRegisterInfo(X, LinuxCFI ? M68k::PC : M68k::A0,
+-                         LinuxCFI, LinuxCFI, M68k::PC);
++  const bool GNUCFI = M68k::usesGNUFrameColumns(TT);
++  InitM68kMCRegisterInfo(X, GNUCFI ? M68k::PC : M68k::A0,
++                         /*DwarfFlavour=*/TT.isOSLinux(),
++                         /*EHFlavour=*/GNUCFI, M68k::PC);
+   return X;
+ }
+ 

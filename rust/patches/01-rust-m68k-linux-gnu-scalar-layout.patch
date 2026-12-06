@@ -1,0 +1,16 @@
+diff --git a/compiler/rustc_target/src/spec/targets/m68k_unknown_linux_gnu.rs b/compiler/rustc_target/src/spec/targets/m68k_unknown_linux_gnu.rs
+--- a/compiler/rustc_target/src/spec/targets/m68k_unknown_linux_gnu.rs
++++ b/compiler/rustc_target/src/spec/targets/m68k_unknown_linux_gnu.rs
+@@ -16,7 +16,11 @@
+             std: Some(true),
+         },
+         pointer_width: 32,
+-        data_layout: "E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16".into(),
++        data_layout: concat!(
++            "E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32",
++            "-i64:16:64-i128:32:64-f32:16:32-f64:16:64-n8:16:32-a:0:16-S16",
++        )
++        .into(),
+         arch: Arch::M68k,
+         options: TargetOptions {
+             endian: Endian::Big,

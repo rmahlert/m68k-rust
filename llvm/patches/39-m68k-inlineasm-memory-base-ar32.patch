@@ -1,0 +1,72 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -1129,6 +1129,23 @@
+     Opnd = CurDAG->getTargetConstant(unsigned(Kind), SDLoc(), MVT::i32);
+     return true;
+   };
++  auto addBaseKind = [&](SDValue &Opnd, AMK Kind, SDValue &Base) {
++    // INLINEASM has no MxARI/MxARID/MxARII operand descriptor to constrain
++    // the base to An. Leave frame indices for frame elimination and keep
++    // fixed address registers; a data register is valid as an index only.
++    auto *Reg = dyn_cast<RegisterSDNode>(Base);
++    if (Base.getOpcode() != ISD::TargetFrameIndex &&
++        !(Reg && Reg->getReg().isPhysical() &&
++          M68k::AR32RegClass.contains(Reg->getReg().asMCReg()))) {
++      SDLoc DL(Base);
++      SDValue RC =
++          CurDAG->getTargetConstant(M68k::AR32RegClassID, DL, MVT::i32);
++      Base = SDValue(CurDAG->getMachineNode(TargetOpcode::COPY_TO_REGCLASS, DL,
++                                            Base.getValueType(), Base, RC),
++                     0);
++    }
++    return addKind(Opnd, Kind);
++  };
+ 
+   switch (ConstraintID) {
+   // Generic memory operand.
+@@ -1140,7 +1157,7 @@
+     // right now we simply sort them by descending complexity. Maybe we should
+     // adjust this by code model and/or relocation mode in the future.
+     if (SelectARII(nullptr, Op, Operands[1], Operands[2], Operands[3]) &&
+-        addKind(Operands[0], AMK::f)) {
++        addBaseKind(Operands[0], AMK::f, Operands[2])) {
+       OutOps.insert(OutOps.end(), &Operands[0], Operands + 4);
+       return false;
+     }
+@@ -1148,13 +1165,14 @@
+     if ((SelectPCI(nullptr, Op, Operands[1], Operands[2]) &&
+          addKind(Operands[0], AMK::k)) ||
+         (SelectARID(nullptr, Op, Operands[1], Operands[2]) &&
+-         addKind(Operands[0], AMK::p))) {
++         addBaseKind(Operands[0], AMK::p, Operands[2]))) {
+       OutOps.insert(OutOps.end(), &Operands[0], Operands + 3);
+       return false;
+     }
+ 
+     if ((SelectPCD(nullptr, Op, Operands[1]) && addKind(Operands[0], AMK::q)) ||
+-        (SelectARI(nullptr, Op, Operands[1]) && addKind(Operands[0], AMK::j)) ||
++        (SelectARI(nullptr, Op, Operands[1]) &&
++         addBaseKind(Operands[0], AMK::j, Operands[1])) ||
+         (SelectAL(nullptr, Op, Operands[1]) && addKind(Operands[0], AMK::b))) {
+       OutOps.insert(OutOps.end(), {Operands[0], Operands[1]});
+       return false;
+@@ -1168,7 +1186,7 @@
+     // 'j' addressing mode.
+     // TODO: Add support for 'o' and 'e' after their
+     // select functions are implemented.
+-    if (SelectARI(nullptr, Op, Base) && addKind(AMKind, AMK::j)) {
++    if (SelectARI(nullptr, Op, Base) && addBaseKind(AMKind, AMK::j, Base)) {
+       OutOps.insert(OutOps.end(), {AMKind, Base});
+       return false;
+     }
+@@ -1178,7 +1196,8 @@
+   case InlineAsm::ConstraintCode::Um: {
+     SDValue AMKind, Base, Offset;
+     // 'p' addressing mode.
+-    if (SelectARID(nullptr, Op, Offset, Base) && addKind(AMKind, AMK::p)) {
++    if (SelectARID(nullptr, Op, Offset, Base) &&
++        addBaseKind(AMKind, AMK::p, Base)) {
+       OutOps.insert(OutOps.end(), {AMKind, Offset, Base});
+       return false;
+     }

@@ -1,0 +1,66 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -2403,51 +2403,25 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+-  // (select (x == 0), -1, y) -> (sign_bit (x - 1)) | y
+-  // (select (x == 0), y, -1) -> ~(sign_bit (x - 1)) | y
+-  // (select (x != 0), y, -1) -> (sign_bit (x - 1)) | y
+-  // (select (x != 0), -1, y) -> ~(sign_bit (x - 1)) | y
++  // Scc produces a byte mask from the tested condition. CMP does not
++  // write X, so a SUBX-based carry mask is not equivalent.
+   if (Cond.getOpcode() == M68kISD::SETCC &&
+       Cond.getOperand(1).getOpcode() == M68kISD::CMP &&
+       isNullConstant(Cond.getOperand(1).getOperand(0))) {
+-    SDValue Cmp = Cond.getOperand(1);
+ 
+     unsigned CondCode = Cond.getConstantOperandVal(0);
+ 
+     if ((isAllOnesConstant(Op1) || isAllOnesConstant(Op2)) &&
+         (CondCode == M68k::COND_EQ || CondCode == M68k::COND_NE)) {
+       SDValue Y = isAllOnesConstant(Op2) ? Op1 : Op2;
+ 
+-      SDValue CmpOp0 = Cmp.getOperand(1);
+-      // Apply further optimizations for special cases
+-      // (select (x != 0), -1, 0) -> neg & sbb
+-      // (select (x == 0), 0, -1) -> neg & sbb
+-      if (isNullConstant(Y) &&
+-          (isAllOnesConstant(Op1) == (CondCode == M68k::COND_NE))) {
+-
+-        SDVTList VTs = DAG.getVTList(CmpOp0.getValueType(), MVT::i32);
+-
+-        SDValue Neg =
+-            DAG.getNode(M68kISD::SUB, DL, VTs,
+-                        DAG.getConstant(0, DL, CmpOp0.getValueType()), CmpOp0);
+-
+-        SDValue Res = DAG.getNode(M68kISD::SETCC_CARRY, DL, Op.getValueType(),
+-                                  DAG.getConstant(M68k::COND_CS, DL, MVT::i8),
+-                                  SDValue(Neg.getNode(), 1));
+-        return Res;
+-      }
+-
+-      Cmp = DAG.getNode(M68kISD::CMP, DL, MVT::i8,
+-                        DAG.getConstant(1, DL, CmpOp0.getValueType()), CmpOp0);
+-
+-      SDValue Res = // Res = 0 or -1.
+-          DAG.getNode(M68kISD::SETCC_CARRY, DL, Op.getValueType(),
+-                      DAG.getConstant(M68k::COND_CS, DL, MVT::i8), Cmp);
+-
+-      if (isAllOnesConstant(Op1) != (CondCode == M68k::COND_EQ))
+-        Res = DAG.getNOT(DL, Res, Res.getValueType());
+-
+-      if (!isNullConstant(Op2))
+-        Res = DAG.getNode(ISD::OR, DL, Res.getValueType(), Res, Y);
+-      return Res;
++      unsigned MaskCC = isAllOnesConstant(Op1)
++                            ? CondCode
++                            : M68k::GetOppositeBranchCondition(
++                                  static_cast<M68k::CondCode>(CondCode));
++      SDValue Mask = DAG.getNode(M68kISD::SETCC, DL, MVT::i8,
++                                 DAG.getConstant(MaskCC, DL, MVT::i8),
++                                 Cond.getOperand(1));
++      Mask = DAG.getSExtOrTrunc(Mask, DL, Op.getValueType());
++      return DAG.getNode(ISD::OR, DL, Op.getValueType(), Mask, Y);
+     }
+   }
+ 
+   // Look past (and (setcc_carry (cmp ...)), 1).

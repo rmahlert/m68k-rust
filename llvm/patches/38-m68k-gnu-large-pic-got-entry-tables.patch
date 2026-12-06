@@ -1,0 +1,85 @@
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -138,6 +138,11 @@
+ 
+   unsigned getJumpTableEncoding() const;
+ 
++  /// GNU ld resolves R_68K_GOT32O (@GOTOFF) to the offset of the symbol's
++  /// GOT entry, never to the distance between the GOT and the symbol. In GNU
++  /// large-model PIC a local @GOTOFF address must be loaded from that entry.
++  bool usesGNULargePICGOTEntries() const;
++
+   /// The GNU/Linux ABI guarantees word alignment at entry (S16).
+   /// Preferred call-site alignment is not a guarantee from external callers.
+   Align getStackAlignment() const {
+--- a/llvm/lib/Target/M68k/M68kSubtarget.cpp
++++ b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+@@ -264,8 +264,21 @@
+   }
+ }
+ 
++bool M68kSubtarget::usesGNULargePICGOTEntries() const {
++  const Triple &TT = getTargetTriple();
++  return TM.getCodeModel() == CodeModel::Large && isPositionIndependent() &&
++         TT.isOSLinux() && TT.getEnvironment() == Triple::GNU &&
++         atLeastM68020();
++}
++
+ unsigned M68kSubtarget::getJumpTableEncoding() const {
+   if (isPositionIndependent()) {
++    // EK_Custom32 entries are "label - GOT", which GNU ld cannot express:
++    // R_68K_GOT32O is a GOT entry offset. 68020+ reaches any 32-bit
++    // table-relative entry, so use label differences there.
++    if (usesGNULargePICGOTEntries())
++      return MachineJumpTableInfo::EK_LabelDifference32;
++
+     // The only time we want to use GOTOFF(used when with EK_Custom32) is when
+     // the potential delta between the jump target and table base can be larger
+     // than displacement field, which is True for older CPUs(16 bit disp)
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -2740,9 +2740,16 @@
+     WrapperKind = M68kISD::WrapperPC;
+   }
+ 
++  // A GNU GOT entry holds the pool entry's address; any byte offset applies
++  // to that address, not to the GOT entry offset.
++  bool GOTEntry = OpFlag == M68kII::MO_GOTOFF &&
++                  Subtarget.usesGNULargePICGOTEntries();
++  int64_t Offset = GOTEntry ? CP->getOffset() : 0;
++
+   MVT PtrVT = getPointerTy(DAG.getDataLayout());
+   SDValue Result = DAG.getTargetConstantPool(
+-      CP->getConstVal(), PtrVT, CP->getAlign(), CP->getOffset(), OpFlag);
++      CP->getConstVal(), PtrVT, CP->getAlign(), GOTEntry ? 0 : CP->getOffset(),
++      OpFlag);
+ 
+   SDLoc DL(CP);
+   Result = DAG.getNode(WrapperKind, DL, PtrVT, Result);
+@@ -2754,6 +2761,14 @@
+                          Result);
+   }
+ 
++  if (GOTEntry) {
++    Result = DAG.getLoad(PtrVT, DL, DAG.getEntryNode(), Result,
++                         MachinePointerInfo::getGOT(DAG.getMachineFunction()));
++    if (Offset != 0)
++      Result = DAG.getNode(ISD::ADD, DL, PtrVT, Result,
++                           DAG.getConstant(Offset, DL, PtrVT));
++  }
++
+   return Result;
+ }
+ 
+@@ -2912,6 +2927,11 @@
+                          Result);
+   }
+ 
++  // The GNU GOT entry holds the table's address (see getJumpTableEncoding).
++  if (OpFlag == M68kII::MO_GOTOFF && Subtarget.usesGNULargePICGOTEntries())
++    Result = DAG.getLoad(PtrVT, DL, DAG.getEntryNode(), Result,
++                         MachinePointerInfo::getGOT(DAG.getMachineFunction()));
++
+   return Result;
+ }
+ 

@@ -1,0 +1,105 @@
+--- a/library/unwind/src/libunwind.rs
++++ b/library/unwind/src/libunwind.rs
+@@ -32,11 +32,89 @@
+ unsafe extern "C" {
+     pub fn _Unwind_DeleteException(exception: *mut _Unwind_Exception);
+     pub fn _Unwind_GetLanguageSpecificData(ctx: *mut _Unwind_Context) -> *mut c_void;
++}
++#[cfg(not(all(
++    target_arch = "m68k",
++    target_os = "linux",
++    target_env = "gnu",
++    not(any(feature = "llvm-libunwind", feature = "system-llvm-libunwind")),
++)))]
++unsafe extern "C" {
+     pub fn _Unwind_GetRegionStart(ctx: *mut _Unwind_Context) -> _Unwind_Ptr;
+     pub fn _Unwind_GetTextRelBase(ctx: *mut _Unwind_Context) -> _Unwind_Ptr;
+     pub fn _Unwind_GetDataRelBase(ctx: *mut _Unwind_Context) -> _Unwind_Ptr;
+ }
+ 
++// GNU m68k returns the integer typedefs _Unwind_Word and _Unwind_Ptr in D0,
++// but returns C pointers in A0. Keep that distinction at the libgcc boundary.
++#[cfg(all(
++    target_arch = "m68k",
++    target_os = "linux",
++    target_env = "gnu",
++    not(any(feature = "llvm-libunwind", feature = "system-llvm-libunwind")),
++))]
++mod m68k_libgcc {
++    use super::{_Unwind_Context, _Unwind_Ptr, _Unwind_Word, c_int};
++    use core::ptr::with_exposed_provenance;
++
++    mod ffi {
++        use super::{_Unwind_Context, c_int};
++
++        unsafe extern "C" {
++            pub(super) fn _Unwind_GetGR(ctx: *mut _Unwind_Context, reg_index: c_int) -> usize;
++            pub(super) fn _Unwind_SetGR(ctx: *mut _Unwind_Context, reg_index: c_int, value: usize);
++            pub(super) fn _Unwind_GetIPInfo(ctx: *mut _Unwind_Context, before: *mut c_int) -> usize;
++            pub(super) fn _Unwind_SetIP(ctx: *mut _Unwind_Context, value: usize);
++            pub(super) fn _Unwind_GetRegionStart(ctx: *mut _Unwind_Context) -> usize;
++            pub(super) fn _Unwind_GetTextRelBase(ctx: *mut _Unwind_Context) -> usize;
++            pub(super) fn _Unwind_GetDataRelBase(ctx: *mut _Unwind_Context) -> usize;
++        }
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_GetGR(ctx: *mut _Unwind_Context, reg_index: c_int) -> _Unwind_Word {
++        with_exposed_provenance(unsafe { ffi::_Unwind_GetGR(ctx, reg_index) })
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_SetGR(ctx: *mut _Unwind_Context, reg_index: c_int, value: _Unwind_Word) {
++        unsafe { ffi::_Unwind_SetGR(ctx, reg_index, value.expose_provenance()) }
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_GetIPInfo(ctx: *mut _Unwind_Context, before: *mut c_int) -> _Unwind_Ptr {
++        with_exposed_provenance(unsafe { ffi::_Unwind_GetIPInfo(ctx, before) })
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_SetIP(ctx: *mut _Unwind_Context, value: _Unwind_Ptr) {
++        unsafe { ffi::_Unwind_SetIP(ctx, value.expose_provenance()) }
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_GetRegionStart(ctx: *mut _Unwind_Context) -> _Unwind_Ptr {
++        with_exposed_provenance(unsafe { ffi::_Unwind_GetRegionStart(ctx) })
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_GetTextRelBase(ctx: *mut _Unwind_Context) -> _Unwind_Ptr {
++        with_exposed_provenance(unsafe { ffi::_Unwind_GetTextRelBase(ctx) })
++    }
++
++    #[inline]
++    pub unsafe fn _Unwind_GetDataRelBase(ctx: *mut _Unwind_Context) -> _Unwind_Ptr {
++        with_exposed_provenance(unsafe { ffi::_Unwind_GetDataRelBase(ctx) })
++    }
++}
++
++#[cfg(all(
++    target_arch = "m68k",
++    target_os = "linux",
++    target_env = "gnu",
++    not(any(feature = "llvm-libunwind", feature = "system-llvm-libunwind")),
++))]
++pub use m68k_libgcc::*;
++
+ cfg_select! {
+     any(target_vendor = "apple", target_os = "netbsd", not(target_arch = "arm")) => {
+         // Not ARM EHABI
+@@ -51,6 +129,12 @@
+         pub const _UA_FORCE_UNWIND: c_int = 8;
+         //pub const _UA_END_OF_STACK: c_int = 16;
+ 
++        #[cfg(not(all(
++            target_arch = "m68k",
++            target_os = "linux",
++            target_env = "gnu",
++            not(any(feature = "llvm-libunwind", feature = "system-llvm-libunwind")),
++        )))]
+         #[cfg_attr(
+             all(feature = "llvm-libunwind", any(target_os = "fuchsia", target_os = "linux")),
+             link(name = "unwind", kind = "static", modifiers = "-bundle")

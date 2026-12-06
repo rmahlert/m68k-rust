@@ -1,0 +1,47 @@
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -200,28 +200,19 @@
+                                            MachineBasicBlock::iterator MBBI,
+                                            const DebugLoc &DL, unsigned Reg,
+                                            uint64_t MaxAlign) const {
+-  uint64_t Val = -MaxAlign;
+-  unsigned AndOp = M68k::AND32di;
+-  unsigned MovOp = M68k::MOV32rr;
+-
+-  // This function is normally used with SP which is Address Register, but AND,
+-  // or any other logical instructions in M68k do not support ARs so we need
+-  // to use a temp Data Register to perform the op.
+-  unsigned Tmp = M68k::D0;
+-
+-  BuildMI(MBB, MBBI, DL, TII.get(MovOp), Tmp)
+-      .addReg(Reg)
+-      .setMIFlag(MachineInstr::FrameSetup);
+-
+-  MachineInstr *MI = BuildMI(MBB, MBBI, DL, TII.get(AndOp), Tmp)
+-                         .addReg(Tmp)
+-                         .addImm(Val)
+-                         .setMIFlag(MachineInstr::FrameSetup);
+-
+-  // The CCR implicit def is dead.
+-  MI->getOperand(3).setIsDead();
+-
+-  BuildMI(MBB, MBBI, DL, TII.get(MovOp), Reg)
+-      .addReg(Tmp)
+-      .setMIFlag(MachineInstr::FrameSetup);
++  assert(Reg == StackPtr && "stack realignment must operate on SP");
++  // No data register is implicitly free at function entry: even D0/D1
++  // can hold arguments. Use a temporary word below the allocated frame.
++  // The CFA is already FP-based; restore the exact align_down(old SP)
++  // rather than aligning the decremented SP.
++  BuildStackAdjustment(MBB, MBBI, DL, -4, /*InEpilogue=*/false)
++      .setMIFlag(MachineInstr::FrameSetup);
++  BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32ja))
++      .addReg(Reg).addReg(Reg).setMIFlag(MachineInstr::FrameSetup);
++  BuildMI(MBB, MBBI, DL, TII.get(M68k::ADD32ji))
++      .addReg(Reg).addImm(4).setMIFlag(MachineInstr::FrameSetup);
++  BuildMI(MBB, MBBI, DL, TII.get(M68k::AND32ji))
++      .addReg(Reg).addImm(-MaxAlign).setMIFlag(MachineInstr::FrameSetup);
++  BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aj), Reg)
++      .addReg(Reg).setMIFlag(MachineInstr::FrameSetup);
+ }

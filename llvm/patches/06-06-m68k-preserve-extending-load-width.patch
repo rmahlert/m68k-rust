@@ -1,0 +1,15 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -245,7 +245,10 @@ static bool isSafeStoreLoad(SDNode *N) {
+   if (!ST)
+     return false;
+   auto *LD = dyn_cast<LoadSDNode>(ST->getValue());
+-  if (!LD)
++  // A memory-to-memory MOVE uses the same width at both addresses.
++  // An extending load has the store's value type but reads fewer bytes.
++  if (!LD || LD->getExtensionType() != ISD::NON_EXTLOAD ||
++      LD->getMemoryVT() != ST->getMemoryVT())
+     return false;
+   // Load and store chains can be unrelated; guard against either side
+   // depending on a different call sequence boundary.

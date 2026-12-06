@@ -1,0 +1,24 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -101,7 +101,7 @@
+   }
+ 
+   bool hasIndexReg() const {
+-    return BaseType == Base::RegBase && IndexReg.getNode() != nullptr;
++    return IndexReg.getNode() != nullptr;
+   }
+ 
+   /// True if address mode type supports displacement
+@@ -586,7 +586,10 @@
+     break;
+ 
+   case ISD::FrameIndex:
+-    if (AM.isDispAddrType() &&
++    // Brief indexed addressing has only d8. Materialize the frame address
++    // in a register for ARII; its final stack offset is not known yet.
++    if (AM.AM != M68kISelAddressMode::AddrType::ARII &&
++        AM.isDispAddrType() &&
+         AM.BaseType == M68kISelAddressMode::Base::RegBase &&
+         AM.BaseReg.getNode() == nullptr && doesDispFitFI(AM)) {
+       AM.BaseType = M68kISelAddressMode::Base::FrameIndexBase;

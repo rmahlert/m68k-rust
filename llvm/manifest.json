@@ -1,0 +1,370 @@
+{
+ "base": {
+  "what": "llvm-project as shipped in the source tarball of rustc nightly 6905905bb (src/llvm-project)",
+  "commit": "08ec928a5bd1866f4008c8ad216166ca685fd380"
+ },
+ "apply": "in SERIES order, git apply -p1, from the llvm-project root",
+ "patches": [
+  {
+   "step": 1,
+   "file": "01-01-ccr.patch",
+   "sha256": "5fde67c25c17046cc1dce135d37faa21c70dde47ca561c78849817603b102f7d",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrData.td",
+    "llvm/lib/Target/M68k/M68kInstrInfo.cpp",
+    "llvm/lib/Target/M68k/M68kInstrInfo.td",
+    "llvm/lib/Target/M68k/M68kSubtarget.h"
+   ]
+  },
+  {
+   "step": 2,
+   "file": "02-02-m68k-materialize-pc-store-base.patch",
+   "sha256": "16cbb9146cb44662c8124a248c34ffb279ad740238bdaaa03b278942da31a111",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp"
+   ]
+  },
+  {
+   "step": 3,
+   "file": "03-03-m68k-large-got-base.patch",
+   "sha256": "4d77c051aa529c2120ec8ab373985b61600a28d6e88608a37f18470ca5605bd7",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp",
+    "llvm/lib/Target/M68k/M68kInstrFormats.td",
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp"
+   ]
+  },
+  {
+   "step": 4,
+   "file": "04-04-m68k-frame-index-dynamic-offset.patch",
+   "sha256": "135210677c3d6d9dd6b2e6a449fff81cd7e759d40c44b872492b203c67873d68",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp"
+   ]
+  },
+  {
+   "step": 5,
+   "file": "05-05-m68k-frame-base-index-predicate.patch",
+   "sha256": "9f142cd61f9594c746883cb763f894ed7f9de2f244c367abb6bbdb4aadd5c1c3",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp"
+   ]
+  },
+  {
+   "step": 6,
+   "file": "06-06-m68k-preserve-extending-load-width.patch",
+   "sha256": "cb252b5268fc0633d09246361c1eea516dcbf0fea48ea24c2f1ddf15c91a4edb",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp"
+   ]
+  },
+  {
+   "step": 7,
+   "file": "07-07-m68k-quotient-only-dr.patch",
+   "sha256": "e7db577c5091d142f5bbdea4279570504646d33581147b160761feb420029365",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrArithmetic.td"
+   ]
+  },
+  {
+   "step": 8,
+   "file": "08-08-m68k-linux-cfi-registers.patch",
+   "sha256": "4eb894406ff893ab88cbdf78f6d4734de29ace01104782904cd2919c821bc43d",
+   "files": [
+    "llvm/lib/Target/M68k/M68kRegisterInfo.td",
+    "llvm/lib/Target/M68k/M68kRegisterInfo.cpp",
+    "llvm/lib/Target/M68k/M68kSubtarget.h",
+    "llvm/lib/Target/M68k/M68kSubtarget.cpp",
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp"
+   ]
+  },
+  {
+   "step": 9,
+   "file": "09-09-m68k-prologue-cfa-offset.patch",
+   "sha256": "673e7c93264cd6d0770723d476676d76f295cce879e894177b596fe4451875b5",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp"
+   ]
+  },
+  {
+   "step": 10,
+   "file": "10-10-m68k-movem-prologue-cfi.patch",
+   "sha256": "7a72fa7368fdcf486699ba7e866fabcffb85e8fca67fd4bfd97391c7f2ad4e8a",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp"
+   ]
+  },
+  {
+   "step": 11,
+   "file": "11-11-m68k-hard-float-boundary.patch",
+   "sha256": "f07986840afef8d5a113537abe66630b47a218598747781db5db762a6f889b3b",
+   "files": [
+    "llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp",
+    "llvm/lib/Target/M68k/M68kExpandPseudo.cpp",
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp",
+    "llvm/lib/Target/M68k/M68kISelLowering.h",
+    "llvm/lib/Target/M68k/M68kInstrData.td",
+    "llvm/lib/Target/M68k/M68kRegisterInfo.cpp"
+   ]
+  },
+  {
+   "step": 12,
+   "file": "12-12-m68k-collapse-movem-order.patch",
+   "sha256": "d1a4002fa706178b6dde0007b18b38e0cb9b79eaa920eb19eda8bba67d0d578a",
+   "files": [
+    "llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp"
+   ]
+  },
+  {
+   "step": 13,
+   "file": "13-13-m68k-word-extend-data-reg.patch",
+   "sha256": "03304089abdd10e176abd52b35ede9f5a46ca7c410c6e54074dc5a87819d8ddc",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrData.td"
+   ]
+  },
+  {
+   "step": 14,
+   "file": "14-14-m68k-movea-signed-imm.patch",
+   "sha256": "c5f9c7774fe2cb0ba6c2ee7b69faec5a18dc61ef877c23703c02d3d70e02b40b",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrInfo.cpp"
+   ]
+  },
+  {
+   "step": 15,
+   "file": "15-15-m68k-select-condition-mask.patch",
+   "sha256": "094058d488318fa1cc3e40cac579e928aff8218d20c3a449348eeddbd88b505b",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 16,
+   "file": "16-16-m68k-collapse-movem-ranges.patch",
+   "sha256": "6eb3961a1b1c5602d2380465de6a76662dd76a6ca1cc96dfd02835df60bac548",
+   "files": [
+    "llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp"
+   ]
+  },
+  {
+   "step": 17,
+   "file": "17-17-m68k-narrow-mul-overflow.patch",
+   "sha256": "dd3a7a5464030e847b91a579ba0ee67ec664bc9be4e31f891427117022e38014",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 18,
+   "file": "18-18-m68k-realign-preserve-inputs.patch",
+   "sha256": "dcab9b646eb05451cc5907b6a3361d3fdaca0f0e538832c261e6bff301e5abf0",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp"
+   ]
+  },
+  {
+   "step": 19,
+   "file": "19-19-m68k-linux-stack-entry-alignment.patch",
+   "sha256": "7fa043846286d7ccf87664f40b8a087937e894a109bfdadf5ecd97ea5660d156",
+   "files": [
+    "llvm/lib/Target/M68k/M68kSubtarget.h",
+    "llvm/lib/Target/M68k/M68kSubtarget.cpp",
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 20,
+   "file": "20-20-m68k-linux-fp-movem-cfi.patch",
+   "sha256": "1f7d8ba5affb8073bc26eecde20bb974fad9374546b2205bdd45dca4edcf56eb",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp"
+   ]
+  },
+  {
+   "step": 21,
+   "file": "21-21-llvm-m68k-linux-gnu-scalar-layout.patch",
+   "sha256": "231f6209d13c0aaae8b60bbead5eeec8814b6450e587c96ecfb54739fa557a93",
+   "files": [
+    "llvm/lib/TargetParser/TargetDataLayout.cpp"
+   ]
+  },
+  {
+   "step": 22,
+   "file": "22-22-m68k-linux-scalar-stack-slot-alignment.patch",
+   "sha256": "e18c6dc05e27150bfb09108715bbdfb6624946141b4fdc18e54b55673020d69f",
+   "files": [
+    "llvm/lib/Target/M68k/M68kCallingConv.td",
+    "llvm/lib/Target/M68k/M68kSubtarget.h"
+   ]
+  },
+  {
+   "step": 23,
+   "file": "23-23-llvm-m68k-linux-gnu-sret.patch",
+   "sha256": "a6ddfb7862c82ba2a93fd999947282ae4c2959e41625caa17906fc2654852fcb",
+   "files": [
+    "llvm/lib/Target/M68k/M68kSubtarget.h",
+    "llvm/lib/Target/M68k/M68kCallingConv.td",
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp",
+    "llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp"
+   ]
+  },
+  {
+   "step": 24,
+   "file": "24-24-m68k-btst-immediate-operand.patch",
+   "sha256": "5b43e02868011a43816e29ab973c0188e9ae9d5f7bcfdd029c5305a1b92dc03c",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrBits.td"
+   ]
+  },
+  {
+   "step": 25,
+   "file": "25-25-llvm-m68k-linux-gnu-f128-libcalls.patch",
+   "sha256": "ec2cd123c38912c81b2032d41686140acc5e2e491c3088c76c267beeffa9743d",
+   "files": [
+    "llvm/include/llvm/IR/RuntimeLibcalls.td"
+   ]
+  },
+  {
+   "step": 26,
+   "file": "26-26-gnu-large-pic-relocations.patch",
+   "sha256": "12a2af7c6a046a847b1d578ce99a209920ee1efb3068df9bcf3fd2c427f65802",
+   "files": [
+    "llvm/lib/Target/M68k/M68kMCInstLower.cpp"
+   ]
+  },
+  {
+   "step": 27,
+   "file": "27-27-m68k-verify-lea32l-suppressed-index.patch",
+   "sha256": "225ee121541ce4589bfc28431622b775646de80d03ba23298cbbeaa95d57a94e",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrInfo.cpp"
+   ]
+  },
+  {
+   "step": 28,
+   "file": "28-28-gnu-large-pic-data-value.patch",
+   "sha256": "5e92a90b6505fff1d2cbbb10937e1cde83d2c34d108da8c6712e9522e464425e",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 29,
+   "file": "29-m68k-gnu-elf-unwind-columns.patch",
+   "sha256": "cf40a9c54c9c10a415030a9bbe76e9124d01c97bb6900fe83bd1a8164f21708b",
+   "files": [
+    "llvm/include/llvm/TargetParser/M68kTargetParser.h",
+    "llvm/lib/MC/MCDwarf.cpp",
+    "llvm/lib/Target/M68k/M68kRegisterInfo.cpp",
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp"
+   ]
+  },
+  {
+   "step": 30,
+   "file": "30-m68k-preserve-incoming-a4.patch",
+   "sha256": "046e4fa05a87e2ff01326ffd5a8da193f3ef1116768e0dc149edc6734411f881",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp"
+   ]
+  },
+  {
+   "step": 31,
+   "file": "31-m68k-fast-incoming-scalar-slot.patch",
+   "sha256": "9867d819d15b9ae1501516a90683664da4af3e7d1ee3785ee7bf7410dd90233e",
+   "files": [
+    "llvm/lib/Target/M68k/M68kCallingConv.h",
+    "llvm/lib/Target/M68k/M68kCallingConv.td",
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 32,
+   "file": "32-m68k-plain-return-cfi-candidate.patch",
+   "sha256": "8b5e83946c644e2b6cf8a5a9896dfb5edfdcab8f080f03c693b2f5b2644013fa",
+   "files": [
+    "llvm/lib/Target/M68k/M68kAsmPrinter.cpp"
+   ]
+  },
+  {
+   "step": 33,
+   "file": "33-m68k-realigned-plain-return-cfi-candidate.patch",
+   "sha256": "0109b7d8c1e2a8a276cb000f05015f15f65d03748915b37ca35eae76d262e457",
+   "files": [
+    "llvm/lib/Target/M68k/M68kAsmPrinter.cpp"
+   ]
+  },
+  {
+   "step": 35,
+   "file": "34-lea.patch",
+   "sha256": "b114e079903ec7e81249388b534d78f8c895aad950c360119b0834813fc03530",
+   "files": [
+    "llvm/lib/Target/M68k/M68kInstrData.td"
+   ]
+  },
+  {
+   "step": 36,
+   "file": "35-m68k-postlayout-frame-store.rebased.patch",
+   "sha256": "0be1fb2e9596442e84d63ff8271b1822701ac1ab83b9408d4f8a4caeae11f867",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp",
+    "llvm/lib/Target/M68k/M68kFrameLowering.h"
+   ]
+  },
+  {
+   "step": 37,
+   "file": "36-gnu-large-pic-function-address.patch",
+   "sha256": "b7f8bb9129a36e548ec788b4979351cc722a7e2781d091d44de1f87d0710faec",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 38,
+   "file": "37-m68k-gnu-got-entry-symbols.patch",
+   "sha256": "94af550ae8c8bec175bf35bb67347cb83294daa18cb9eee96b151fd7986ee6f1",
+   "files": [
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kELFObjectWriter.cpp"
+   ]
+  },
+  {
+   "step": 39,
+   "file": "38-m68k-gnu-large-pic-got-entry-tables.patch",
+   "sha256": "7f0222c08ca283a08af843db634e32336763dc3b8399ab12df6fd70910178177",
+   "files": [
+    "llvm/lib/Target/M68k/M68kSubtarget.h",
+    "llvm/lib/Target/M68k/M68kSubtarget.cpp",
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  },
+  {
+   "step": 40,
+   "file": "39-m68k-inlineasm-memory-base-ar32.patch",
+   "sha256": "90abb3868e59b847c39d6130c0df962f60a44edf4c9cb91e471bc0aaede045ea",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp"
+   ]
+  },
+  {
+   "step": 43,
+   "file": "40-m68k-large-frame.patch",
+   "sha256": "17c85bf4c4a195405b3f8d672a9472a93b27c4872bfa2abfb31c29070457727c",
+   "files": [
+    "llvm/lib/Target/M68k/M68kFrameLowering.cpp",
+    "llvm/lib/Target/M68k/M68kFrameLowering.h",
+    "llvm/lib/Target/M68k/M68kRegisterInfo.cpp",
+    "llvm/lib/Target/M68k/M68kRegisterInfo.h",
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp",
+    "llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp"
+   ]
+  },
+  {
+   "step": 44,
+   "file": "41-m68k-musttail-subword.patch",
+   "sha256": "8baffe9896d4472f3780573f63abe4a8336df11106687d77b523540d1182d4fe",
+   "files": [
+    "llvm/lib/Target/M68k/M68kISelLowering.cpp"
+   ]
+  }
+ ]
+}

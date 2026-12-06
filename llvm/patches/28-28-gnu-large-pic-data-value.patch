@@ -1,0 +1,21 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -2849,6 +2849,16 @@
+   // For globals that require a load from a stub to get the address, emit the
+   // load.
+-  if (M68kII::isGlobalStubReference(OpFlags)) {
++  // GNU m68k R_68K_GOT32O denotes the GOT entry's offset, even for hidden
++  // data. Load the object's address before applying any IR byte offset.
++  const TargetMachine &TM = DAG.getTarget();
++  const Triple &TT = TM.getTargetTriple();
++  bool DataGOTSlot = OpFlags == M68kII::MO_GOTOFF &&
++                     !GV->getValueType()->isFunctionTy() &&
++                     TM.getCodeModel() == CodeModel::Large &&
++                     TM.getRelocationModel() == Reloc::PIC_ &&
++                     TT.isOSLinux() && TT.getEnvironment() == Triple::GNU &&
++                     Subtarget.atLeastM68020();
++  if (M68kII::isGlobalStubReference(OpFlags) || DataGOTSlot) {
+     Result = DAG.getLoad(PtrVT, DL, DAG.getEntryNode(), Result,
+                          MachinePointerInfo::getGOT(DAG.getMachineFunction()));
+   }

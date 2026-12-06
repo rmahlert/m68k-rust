@@ -1,0 +1,155 @@
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "llvm/ADT/SmallSet.h"
+ #include "llvm/ADT/SmallString.h"
++#include "llvm/ADT/bit.h"
+ #include "llvm/BinaryFormat/Dwarf.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+@@ -30,7 +31,9 @@
+ #include "llvm/IR/Function.h"
+ #include "llvm/Support/Alignment.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/LEB128.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Target/TargetOptions.h"
+ 
+@@ -487,6 +490,21 @@
+   // Add RETADDR move area to callee saved frame size.
+   int TailCallReturnAddrDelta = MMFI->getTCReturnAddrDelta();
+ 
++  // This path changes the address register of the ordinary PEI spill only.
++  // Do not continue with the old save-after-definition order for a different
++  // frame protocol. In particular the SjLj stash is not the incoming BP.
++  const bool UseBP = TRI->hasBasePointer(MF);
++  if (UseBP && (!HasFP || !TRI->hasStackRealignment(MF) ||
++                TailCallReturnAddrDelta || MMFI->getRestoreBasePointer() ||
++                MMFI->getCalleeSavedFrameSize() || MF.shouldSplitStack() ||
++                MFI.hasTailCall() || !MFI.getSavePoints().empty() ||
++                !MFI.getRestorePoints().empty() || &MBB != &MF.front() ||
++                MF.getFunction().getCallingConv() == CallingConv::M68k_INTR))
++    report_fatal_error("unsupported M68k base-pointer save protocol");
++  if (UseBP && (StackSize < SlotSize || StackSize > INT32_MAX ||
++                MaxAlign > INT32_MAX))
++    report_fatal_error("M68k base-pointer frame size out of range");
++
+   if (TailCallReturnAddrDelta < 0) {
+     MMFI->setCalleeSavedFrameSize(MMFI->getCalleeSavedFrameSize() -
+                                   TailCallReturnAddrDelta);
+@@ -533,6 +551,9 @@
+     if (TRI->hasStackRealignment(MF))
+       NumBytes = alignTo(NumBytes, MaxAlign);
+ 
++    if (UseBP && !isInt<16>(-int64_t(NumBytes)))
++      report_fatal_error("M68k base-pointer frame exceeds LINK.W range");
++
+     // Get the offset of the stack slot for the FP register, which is
+     // guaranteed to be the last slot by processFunctionBeforeFrameFinalized.
+     // Update the frame offset adjustment.
+@@ -610,27 +631,67 @@
+   if (!HasFP)
+     emitSPUpdate(MBB, MBBI, -(int64_t)NumBytes, /*InEpilogue=*/false);
+ 
+-  unsigned SPOrEstablisher = StackPtr;
+-
+-  // If we need a base pointer, set it up here. It's whatever the value
+-  // of the stack pointer is at this point. Any variable size objects
+-  // will be allocated after this, so we can still use the base pointer
+-  // to reference locals.
+-  if (TRI->hasBasePointer(MF)) {
+-    // Update the base pointer with the current stack pointer.
+-    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aa), BasePtr)
+-        .addReg(SPOrEstablisher)
++  int64_t BPSaveDisp = 0;
++  if (UseBP) {
++    // spillCalleeSavedRegisters and restoreCalleeSavedRegisters emit one
++    // displacement MOVEM each, with the same mask and nonfixed starting FI.
++    if (PushedRegs || MBBI == MBB.end() || MBBI->isBundled() ||
++        MBBI->getOpcode() != M68k::MOVM32pm ||
++        !MBBI->getFlag(MachineInstr::FrameSetup) ||
++        !MBBI->getOperand(0).isImm() || MBBI->getOperand(0).getImm() != 0 ||
++        !MBBI->getOperand(1).isFI() || !MBBI->getOperand(2).isImm())
++      report_fatal_error("expected M68k base-pointer callee-save MOVEM");
++    int FI = MBBI->getOperand(1).getIndex();
++    int64_t Mask = MBBI->getOperand(2).getImm();
++    const unsigned BPBit = 1u << TRI->getSpillRegisterOrder(BasePtr);
++    const unsigned NeverSaved = (1u << TRI->getSpillRegisterOrder(FramePtr)) |
++                                (1u << TRI->getSpillRegisterOrder(StackPtr));
++    if (!isUInt<16>(Mask) || !(Mask & BPBit) || (Mask & NeverSaved) ||
++        !MBBI->readsRegister(BasePtr, TRI) || FI < 0 ||
++        FI >= MFI.getObjectIndexEnd() || MFI.isDeadObjectIndex(FI) ||
++        !MFI.isCalleeSavedObjectIndex(FI))
++      report_fatal_error("invalid M68k base-pointer callee-save mask or slot");
++
++    // Use the same final-layout origin as getFrameIndexReference for FI >= 0.
++    // Bound the raw offset BEFORE its legacy int conversion on the reload path.
++    const int64_t Local = getOffsetOfLocalArea();
++    const int64_t Raw = MFI.getObjectOffset(FI);
++    if (Raw < Local - int64_t(StackSize) || Raw > Local)
++      report_fatal_error("M68k base-pointer save outside final frame");
++    BPSaveDisp = Raw - Local + int64_t(StackSize);
++    const unsigned TransferBytes = SlotSize * llvm::popcount(unsigned(Mask));
++    if (!isInt<16>(BPSaveDisp) ||
++        uint64_t(BPSaveDisp) + TransferBytes > LinkBytes)
++      report_fatal_error("M68k base-pointer MOVEM outside allocated LINK frame");
++
++    // Every ordinary return must still read the same transfer through the
++    // live BP, before UNLK. Do not rebase the reload on the dynamic SP.
++    for (MachineBasicBlock &B : MF) {
++      if (B.isEHFuncletEntry() || B.isEHScopeReturnBlock())
++        report_fatal_error("unsupported M68k base-pointer funclet");
++      if (!B.isReturnBlock())
++        continue;
++      auto Ret = B.getFirstTerminator();
++      if (Ret == B.begin() || Ret == B.end() ||
++          (Ret->getOpcode() != M68k::RET && Ret->getOpcode() != M68k::RTS))
++        report_fatal_error("unsupported M68k base-pointer return");
++      if (Ret->getOpcode() == M68k::RET && Ret->getOperand(0).getImm() != 0)
++        report_fatal_error("unsupported M68k base-pointer callee-pop return");
++      auto R = std::prev(Ret);
++      if (R->isBundled() || R->getOpcode() != M68k::MOVM32mp ||
++          !R->getFlag(MachineInstr::FrameDestroy) ||
++          !R->getOperand(0).isImm() || R->getOperand(0).getImm() != Mask ||
++          !R->getOperand(1).isImm() || R->getOperand(1).getImm() != 0 ||
++          !R->getOperand(2).isFI() || R->getOperand(2).getIndex() != FI ||
++          !R->definesRegister(BasePtr, TRI))
++        report_fatal_error("unpaired M68k base-pointer restore");
++    }
++
++    // The aligned SP is precisely the value BP is about to acquire. Keep the
++    // whole store, its implicit uses/kills, all MMOs and the hardware order.
++    BuildMI(MBB, std::next(MBBI), DL, TII.get(M68k::MOV32aa), BasePtr)
++        .addReg(StackPtr)
+         .setMIFlag(MachineInstr::FrameSetup);
+-    if (MMFI->getRestoreBasePointer()) {
+-      // Stash value of base pointer.  Saving SP instead of FP shortens
+-      // dependence chain. Used by SjLj EH.
+-      unsigned Opm = M68k::MOV32ja;
+-      M68k::addRegIndirectWithDisp(BuildMI(MBB, MBBI, DL, TII.get(Opm)),
+-                                   FramePtr, true,
+-                                   MMFI->getRestoreBasePointerOffset())
+-          .addReg(SPOrEstablisher)
+-          .setMIFlag(MachineInstr::FrameSetup);
+-    }
+   }
+ 
+   if (((!HasFP && NumBytes) || PushedRegs) && NeedsDwarfCFI) {
+@@ -706,6 +767,13 @@
+     }
+   }
+ 
++  // Leave the FI intact until the prologue CFI has consumed it. Its rule
++  // begins immediately after the store, before the BP definition above.
++  if (UseBP) {
++    MBBI->getOperand(0).ChangeToImmediate(BPSaveDisp);
++    MBBI->getOperand(1).ChangeToRegister(StackPtr, /*isDef=*/false);
++  }
++
+   // TODO Interrupt handlers
+   // M68k Interrupt handling function cannot assume anything about the
+   // direction flag (DF in CCR register). Clear this flag by creating "cld"

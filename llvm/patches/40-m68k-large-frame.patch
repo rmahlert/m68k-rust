@@ -1,0 +1,518 @@
+diff -ruN a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -30,6 +30,7 @@
+ #include "llvm/CodeGen/MachineMemOperand.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/CodeGen/RegisterScavenging.h"
+ #include "llvm/IR/DataLayout.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/Support/Alignment.h"
+@@ -674,9 +675,17 @@
+     MFI.setOffsetAdjustment(-NumBytes);
+ 
+     LinkBytes = NumBytes;
+-    BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK16))
++    // LINK.W takes a signed 16-bit displacement. A larger frame uses LINK.L
++    // on 68020+, otherwise LINK.W #0 plus an explicit SP adjustment below.
++    // Either way FP = entry SP - 4 and SP = FP - NumBytes afterwards.
++    if (NumBytes > uint64_t(INT32_MAX))
++      report_fatal_error("M68k frame exceeds the 32-bit LINK displacement");
++    const bool LongLink = !isInt<16>(-int64_t(NumBytes));
++    const bool SplitLink = LongLink && !STI.atLeastM68020();
++    BuildMI(MBB, MBBI, DL,
++            TII.get(LongLink && !SplitLink ? M68k::LINK32 : M68k::LINK16))
+         .addReg(M68k::WA6, RegState::Kill)
+-        .addImm(-NumBytes)
++        .addImm(SplitLink ? 0 : -int64_t(NumBytes))
+         .setMIFlag(MachineInstr::FrameSetup);
+ 
+     if (NeedsDwarfCFI) {
+@@ -702,6 +711,14 @@
+                MCCFIInstruction::createDefCfaRegister(nullptr, DwarfFramePtr));
+     }
+ 
++    // LINK.W #0 has saved FP and made the CFA FP-based, exactly as LINK.L
++    // would, so allocating the frame after it needs no CFI of its own. Use
++    // the prologue's (empty) debug location, as for the LINK itself.
++    if (SplitLink)
++      BuildStackAdjustment(MBB, MBBI, DL, -int64_t(NumBytes),
++                           /*InEpilogue=*/false)
++          .setMIFlag(MachineInstr::FrameSetup);
++
+     // Mark the FramePtr as live-in in every block. Don't do this again for
+     // funclet prologues.
+     for (MachineBasicBlock &EveryMBB : MF)
+@@ -739,7 +756,11 @@
+   // If there is an SUB32ri of SP immediately before this instruction, merge
+   // the two. This can be the case when tail call elimination is enabled and
+   // the callee has more arguments then the caller.
+-  NumBytes -= mergeSPUpdates(MBB, MBBI, true);
++  // Only the SP-based path re-emits the merged amount. With a frame pointer
++  // the only SP update that can precede this point is the allocation after
++  // LINK.W #0, which must not be absorbed into the unused NumBytes.
++  if (!HasFP)
++    NumBytes -= mergeSPUpdates(MBB, MBBI, true);
+ 
+   // Adjust stack pointer: ESP -= numbytes.
+   if (!HasFP)
+@@ -1004,6 +1025,78 @@
+   }
+ }
+ 
++// M68kRegisterInfo::eliminateFrameIndex puts the address of a frame
++// reference whose displacement does not fit its field into a scavenged
++// address register. When none is free the scavenger spills one to an
++// emergency slot, which must itself be addressable with a plain d16. Reserve
++// the slots only if some reference may not fit, so that the layout of every
++// other frame is unchanged.
++void M68kFrameLowering::processFunctionBeforeFrameFinalized(
++    MachineFunction &MF, RegScavenger *RS) const {
++  if (!RS)
++    return;
++
++  // The narrowest displacement field among the frame references, the
++  // largest displacement they already carry, and the most frame references
++  // in one instruction (each may need its own scratch register at once).
++  unsigned MinDispBits = 16;
++  uint64_t MaxImm = 0;
++  unsigned MaxRefs = 0;
++  for (const MachineBasicBlock &MBB : MF) {
++    for (const MachineInstr &MI : MBB) {
++      if (MI.isDebugInstr())
++        continue;
++      unsigned Refs = 0;
++      for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
++        if (!MI.getOperand(I).isFI())
++          continue;
++        ++Refs;
++        // Unrecognised forms are diagnosed by eliminateFrameIndex.
++        if (unsigned Bits = M68kRegisterInfo::getFrameIndexDispBits(MI, I)) {
++          int64_t Imm = MI.getOperand(I - 1).getImm();
++          uint64_t AbsImm = Imm < 0 ? 0 - uint64_t(Imm) : uint64_t(Imm);
++          MinDispBits = std::min(MinDispBits, Bits);
++          MaxImm = std::max(MaxImm, AbsImm);
++        }
++      }
++      MaxRefs = std::max(MaxRefs, Refs);
++    }
++  }
++  if (!MaxRefs)
++    return;
++
++  // Bound |FI offset + displacement| for every reference, whichever of SP,
++  // FP or BP it ends up based on: objects lie inside the frame, incoming
++  // arguments above it, and without a reserved call frame SP may also be
++  // displaced by an outgoing argument area. Pad for the saved FP and return
++  // address, the slots added below and realignment.
++  MachineFrameInfo &MFI = MF.getFrameInfo();
++  int64_t ArgEnd = 0;
++  for (int FI = MFI.getObjectIndexBegin(); FI != 0; ++FI)
++    if (!MFI.isDeadObjectIndex(FI))
++      ArgEnd = std::max(ArgEnd, MFI.getObjectOffset(FI) +
++                                    int64_t(MFI.getObjectSize(FI)));
++  uint64_t Bound = MFI.estimateStackSize(MF) + uint64_t(ArgEnd) +
++                   MFI.getMaxCallFrameSize() + MaxImm +
++                   MFI.getMaxAlign().value() + (MaxRefs + 4) * SlotSize;
++  if (Bound <= (uint64_t(1) << (MinDispBits - 1)) - 1)
++    return;
++
++  const TargetRegisterClass &RC = M68k::AR32RegClass;
++  for (unsigned I = 0; I != MaxRefs; ++I)
++    RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(
++        TRI->getSpillSize(RC), TRI->getSpillAlign(RC)));
++}
++
++bool M68kFrameLowering::allocateScavengingFrameIndexesNearIncomingSP(
++    const MachineFunction &MF) const {
++  // Keep the emergency slots next to the register that will address them.
++  // Only a frame-pointer frame without realignment addresses every object
++  // from FP; otherwise objects other than incoming arguments are SP or BP
++  // relative (see M68kRegisterInfo::eliminateFrameIndex).
++  return hasFP(MF) && !TRI->hasStackRealignment(MF);
++}
++
+ void M68kFrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                              BitVector &SavedRegs,
+                                              RegScavenger *RS) const {
+diff -ruN a/llvm/lib/Target/M68k/M68kFrameLowering.h b/llvm/lib/Target/M68k/M68kFrameLowering.h
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.h
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.h
+@@ -97,6 +97,16 @@
+   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
+                             RegScavenger *RS = nullptr) const override;
+ 
++  /// Reserve register scavenger emergency spill slots when a frame reference
++  /// may need its address materialized (see eliminateFrameIndex).
++  void processFunctionBeforeFrameFinalized(MachineFunction &MF,
++                                           RegScavenger *RS) const override;
++
++  /// Place the emergency spill slots next to the register that addresses
++  /// them: FP in a frame-pointer frame without realignment, else SP or BP.
++  bool allocateScavengingFrameIndexesNearIncomingSP(
++      const MachineFunction &MF) const override;
++
+   /// Allows target to override spill slot assignment logic.  If implemented,
+   /// assignCalleeSavedSpillSlots() should assign frame slots to all CSI
+   /// entries and return true.  If this method returns false, spill slots will
+diff -ruN a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -17,11 +17,14 @@
+ #include "M68kMachineFunction.h"
+ #include "M68kSubtarget.h"
+ 
++#include "MCTargetDesc/M68kBaseInfo.h"
+ #include "MCTargetDesc/M68kMCTargetDesc.h"
+ 
+ #include "llvm/CodeGen/MachineFrameInfo.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+ #include "llvm/IR/Function.h"
++#include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/Type.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Debug.h"
+@@ -166,11 +169,78 @@
+   return Reserved;
+ }
+ 
++unsigned M68kRegisterInfo::getFrameIndexDispBits(const MachineInstr &MI,
++                                                 unsigned FIOperandNum) {
++  if (FIOperandNum == 0 || FIOperandNum >= MI.getNumOperands() ||
++      !MI.getOperand(FIOperandNum).isFI() ||
++      !MI.getOperand(FIOperandNum - 1).isImm())
++    return 0;
++
++  if (MI.isInlineAsm()) {
++    // M68kDAGToDAGISel::SelectInlineAsmMemoryOperand emits each memory
++    // operand group as: flag word, MemAddrModeKind, disp, base[, index].
++    int FlagIdx = MI.findInlineAsmFlagIdx(FIOperandNum);
++    if (FlagIdx < 0 || unsigned(FlagIdx) + 3 != FIOperandNum ||
++        !MI.getOperand(FlagIdx + 1).isImm())
++      return 0;
++    const InlineAsm::Flag F(MI.getOperand(FlagIdx).getImm());
++    if (!F.isMemKind())
++      return 0;
++    switch (static_cast<M68k::MemAddrModeKind>(
++        MI.getOperand(FlagIdx + 1).getImm())) {
++    case M68k::MemAddrModeKind::p:
++      return F.getNumOperandRegisters() == 3 ? 16 : 0;
++    case M68k::MemAddrModeKind::f:
++    case M68k::MemAddrModeKind::F:
++      return F.getNumOperandRegisters() == 4 ? 8 : 0;
++    default:
++      return 0;
++    }
++  }
++
++  // The FI must be the base sub-operand, immediately preceded by the
++  // displacement sub-operand, of one memory operand of the instruction.
++  const MCInstrDesc &Desc = MI.getDesc();
++  if (FIOperandNum >= Desc.getNumOperands())
++    return 0;
++  ArrayRef<MCOperandInfo> Info = Desc.operands();
++  const unsigned DispIdx = FIOperandNum - 1;
++  if (Info[DispIdx].OperandType != MCOI::OPERAND_MEMORY ||
++      Info[DispIdx].RegClass != -1 ||
++      Info[FIOperandNum].OperandType != MCOI::OPERAND_MEMORY ||
++      (Info[FIOperandNum].RegClass != M68k::AR32RegClassID &&
++       Info[FIOperandNum].RegClass != M68k::AR32_TCRegClassID))
++    return 0;
++
++  // Walk the TableGen (logical) operands to the one that starts with the
++  // displacement and identify it by its MI operand count: MxARID* is
++  // (disp, base) and MxARII* is (disp, base, index).
++  const unsigned Opc = MI.getOpcode();
++  for (unsigned L = 0, Start = 0; Start <= DispIdx; ++L) {
++    unsigned Size = M68k::getLogicalOperandSize(Opc, L);
++    if (Size == 0 || Start + Size > Desc.getNumOperands())
++      return 0;
++    if (DispIdx < Start + Size) {
++      if (Start != DispIdx)
++        return 0;
++      if (Size == 2)
++        return 16;
++      if (Size == 3 && Info[DispIdx + 2].OperandType == MCOI::OPERAND_MEMORY &&
++          Info[DispIdx + 2].RegClass == M68k::XR32RegClassID)
++        return 8;
++      return 0;
++    }
++    Start += Size;
++  }
++  return 0;
++}
++
+ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+                                            int SPAdj, unsigned FIOperandNum,
+                                            RegScavenger *RS) const {
+   MachineInstr &MI = *II;
+-  MachineFunction &MF = *MI.getParent()->getParent();
++  MachineBasicBlock &MBB = *MI.getParent();
++  MachineFunction &MF = *MBB.getParent();
+   const M68kFrameLowering *TFI = getFrameLowering(MF);
+ 
+   // We have either (i,An,Rn) or (i,An) EA form
+@@ -178,7 +248,14 @@
+   MachineOperand &Disp = MI.getOperand(FIOperandNum - 1);
+   MachineOperand &Base = MI.getOperand(FIOperandNum);
+ 
+-  int Imm = (int)(Disp.getImm());
++  // Classify the operand while the FI is still in place. The width of the
++  // field decides whether the final displacement can be encoded directly.
++  const unsigned DispBits = getFrameIndexDispBits(MI, FIOperandNum);
++  if (!DispBits)
++    report_fatal_error("M68k frame index is not the base of a (d16,An) or "
++                       "(d8,An,Xn) memory operand");
++
++  int64_t Imm = Disp.getImm();
+   int FIndex = (int)(Base.getIndex());
+ 
+   // FIXME tail call: implement jmp from mem
+@@ -211,24 +288,84 @@
+   if (BasePtr == StackPtr)
+     FIOffset += SPAdj;
+ 
+-  switch (MI.getOpcode()) {
+-  case M68k::FP0_LOAD_S:
+-  case M68k::FP0_LOAD_D:
+-  case M68k::FP0_STORE_S:
+-  case M68k::FP0_STORE_D:
+-    if (!isInt<16>(FIOffset + Imm) ||
+-        ((MI.getOpcode() == M68k::FP0_LOAD_D ||
+-          MI.getOpcode() == M68k::FP0_STORE_D) && !isInt<16>(FIOffset + Imm + 4)))
+-      report_fatal_error("M68k FP0 boundary slot exceeds signed d16 frame range");
+-    break;
++  // A non-null RS means the register scavenger is spilling to or reloading
++  // from its emergency slot, and it always passes SPAdj = 0. That is exact
++  // only if the call frame pseudos were already eliminated, which they are
++  // unless the frame both realigns and has a moving SP but no base pointer.
++  if (RS && BasePtr == StackPtr && !TFI->canSimplifyCallFramePseudos(MF))
++    report_fatal_error("M68k register scavenger emergency spill slot cannot "
++                       "be addressed from a moving SP");
++
++  // Every frame access, including the FP0 boundary pseudos (whose companion
++  // word accesses at +4 are separate frame references checked here as well),
++  // gets the same treatment: encode the displacement if it fits the field.
++  const int64_t Offset = FIOffset + Imm;
++  if (isIntN(DispBits, Offset)) {
++    Disp.ChangeToImmediate(Offset);
++    return false;
+   }
+-  Disp.ChangeToImmediate(FIOffset + Imm);
++
++  // Otherwise compute BasePtr + Offset in a scratch address register and
++  // address the operand as (0,Scratch) or (0,Scratch,Xn). The scratch is a
++  // virtual register, allocated after elimination by the register scavenger
++  // (requiresFrameIndexScavenging); M68kFrameLowering reserves an emergency
++  // spill slot, within d16 of its base, for frames where this can happen.
++  //
++  // The scavenger's own emergency spill or reload cannot be materialized
++  // again (it would need another scratch register).
++  if (RS)
++    report_fatal_error(Twine("M68k register scavenger emergency spill slot "
++                             "displacement ") +
++                       Twine(Offset) + " exceeds signed d" + Twine(DispBits) +
++                       " range");
++  if (!isInt<32>(Offset))
++    report_fatal_error(Twine("M68k frame displacement ") + Twine(Offset) +
++                       " exceeds the 32-bit address space");
++
++  // Neither instruction may change CCR, in the model or on the hardware: a
++  // frame access can sit between a CCR producer and its user (spills and
++  // reloads are MOVEM precisely because MOVEM preserves CCR).
++  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++  const DebugLoc &DL = MI.getDebugLoc();
++  const unsigned Flags =
++      MI.getFlags() & (MachineInstr::FrameSetup | MachineInstr::FrameDestroy);
++  Register Scratch = MF.getRegInfo().createVirtualRegister(&M68k::AR32RegClass);
++  // move.l #Offset, Scratch  -- MOVEA.L #imm,An, which leaves CCR unchanged.
++  // MOV32ai shares the MxMove definition (Defs = [CCR]) with MOVE, which does
++  // set CCR, so build this instance without implicit operands: it must not
++  // appear to clobber a live CCR. (LEA abs.L is CCR-free in the model, but
++  // prints as "lea $hex, An", which llvm-mc rejects without
++  // -motorola-integers and GNU as reads as a symbol named "$hex".)
++  MachineInstr *Load =
++      MF.CreateMachineInstr(TII.get(M68k::MOV32ai), DL, /*NoImplicit=*/true);
++  MBB.insert(II, Load);
++  MachineInstrBuilder(MF, Load)
++      .addReg(Scratch, RegState::Define)
++      .addImm(Offset)
++      .setMIFlags(Flags);
++  // lea (0,BasePtr,Scratch.l), Scratch  -- Scratch = BasePtr + Offset. LEA
++  // has no implicit operands; the printed index has no size suffix, which
++  // both llvm-mc and GNU as read as .L.
++  BuildMI(MBB, II, DL, TII.get(M68k::LEA32f), Scratch)
++      .addImm(0)
++      .addReg(BasePtr)
++      .addReg(Scratch, RegState::Kill)
++      .setMIFlags(Flags);
++  Disp.ChangeToImmediate(0);
++  Base.ChangeToRegister(Scratch, /*isDef=*/false, /*isImp=*/false,
++                        /*isKill=*/true);
+   return false;
+ }
+ 
+ bool M68kRegisterInfo::requiresRegisterScavenging(
+     const MachineFunction &MF) const {
+-  return false;
++  // eliminateFrameIndex may need a scratch address register; see there.
++  return true;
++}
++
++bool M68kRegisterInfo::requiresFrameIndexScavenging(
++    const MachineFunction &MF) const {
++  return true;
+ }
+ 
+ bool M68kRegisterInfo::trackLivenessAfterRegAlloc(
+diff -ruN a/llvm/lib/Target/M68k/M68kRegisterInfo.h b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.h
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+@@ -83,8 +83,17 @@
+ 
+   bool requiresRegisterScavenging(const MachineFunction &MF) const override;
+ 
++  bool requiresFrameIndexScavenging(const MachineFunction &MF) const override;
++
+   bool trackLivenessAfterRegAlloc(const MachineFunction &MF) const override;
+ 
++  /// Return the width in bits of the signed displacement field that encodes
++  /// frame index operand \p FIOperandNum of \p MI: 16 for a (d16,An) memory
++  /// operand, 8 for a brief-extension (d8,An,Xn) memory operand, or 0 if the
++  /// operand is not the base register of either form.
++  static unsigned getFrameIndexDispBits(const MachineInstr &MI,
++                                        unsigned FIOperandNum);
++
+   /// FrameIndex represent objects inside a abstract stack. We must replace
+   /// FrameIndex with an stack/frame pointer direct reference.
+   bool eliminateFrameIndex(MachineBasicBlock::iterator II, int SPAdj,
+diff -ruN a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -89,8 +89,11 @@
+   // Specifically ignore overflow/underflow as long as the leakage is
+   // limited to the lower bits. This is to remain compatible with
+   // other assemblers.
+-  assert(isIntN(Size * 8 + 1, static_cast<int64_t>(Value)) &&
+-         "Value does not fit in the Fixup field");
++  // This used to be an assert only, so release builds truncated silently.
++  if (!isIntN(Size * 8 + 1, static_cast<int64_t>(Value)))
++    report_fatal_error(Twine("M68k fixup value ") +
++                       Twine(static_cast<int64_t>(Value)) +
++                       " does not fit in a " + Twine(Size * 8) + "-bit field");
+ 
+   // Write in Big Endian
+   for (unsigned i = 0; i != Size; ++i)
+diff -ruN a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -26,6 +26,8 @@
+ #include "llvm/MC/MCSymbol.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/EndianStream.h"
++#include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <type_traits>
+ 
+@@ -76,6 +78,9 @@
+                            APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                            const MCSubtargetInfo &STI) const;
+ 
++  void checkDisplacement(const MCInst &MI, unsigned OpIdx, unsigned Bits,
++                         int64_t Disp) const;
++
+ public:
+   M68kMCCodeEmitter(const MCInstrInfo &mcii, MCContext &ctx)
+       : MCII(mcii), Ctx(ctx) {}
+@@ -116,6 +121,32 @@
+   Fixups.push_back(MCFixup::create(Offset, Value, Kind, PCRel));
+ }
+ 
++// The displacement sub-operand of a (d16,An) or (d8,An,Xn) memory operand is
++// immediately followed by its address register base sub-operand. Immediate
++// data, absolute addresses and PC-relative operands do not match.
++static bool isAddrRegDisplacement(const MCInstrDesc &Desc, unsigned OpIdx) {
++  if (OpIdx + 1 >= Desc.getNumOperands())
++    return false;
++  const MCOperandInfo &Disp = Desc.operands()[OpIdx];
++  const MCOperandInfo &Base = Desc.operands()[OpIdx + 1];
++  return Disp.OperandType == MCOI::OPERAND_MEMORY && Disp.RegClass == -1 &&
++         Base.OperandType == MCOI::OPERAND_MEMORY &&
++         (Base.RegClass == M68k::AR32RegClassID ||
++          Base.RegClass == M68k::AR32_TCRegClassID);
++}
++
++// A known displacement that does not fit its signed field would otherwise be
++// truncated silently by the generated encoder, changing the address.
++void M68kMCCodeEmitter::checkDisplacement(const MCInst &MI, unsigned OpIdx,
++                                          unsigned Bits, int64_t Disp) const {
++  if (isIntN(Bits, Disp))
++    return;
++  report_fatal_error(Twine("M68k ") + MCII.getName(MI.getOpcode()) +
++                     ": displacement " + Twine(Disp) +
++                     " (operand " + Twine(OpIdx) + ") exceeds signed d" +
++                     Twine(Bits) + " range");
++}
++
+ // We need special handlings for relocatable & pc-relative operands that are
+ // larger than a word.
+ // A M68k instruction is aligned by word (16 bits). That means, 32-bit
+@@ -138,7 +169,13 @@
+                                        const MCSubtargetInfo &STI) const {
+   using value_t = typename select_uint_t<Size>::type;
+   const MCOperand &MCO = MI.getOperand(OpIdx);
++  // Immediate data and absolute addresses keep their existing encoding; a
++  // (d16,An) or (d8,An,Xn) displacement must fit its signed field.
++  const bool IsDisp =
++      Size <= 16 && isAddrRegDisplacement(MCII.get(MI.getOpcode()), OpIdx);
+   if (MCO.isImm()) {
++    if (IsDisp)
++      checkDisplacement(MI, OpIdx, Size, MCO.getImm());
+     Value |= M68k::swapWord<value_t>(static_cast<value_t>(MCO.getImm()));
+   } else if (MCO.isExpr()) {
+     const MCExpr *Expr = MCO.getExpr();
+@@ -146,6 +183,8 @@
+     // Absolute address
+     int64_t Addr;
+     if (Expr->evaluateAsAbsolute(Addr)) {
++      if (IsDisp)
++        checkDisplacement(MI, OpIdx, Size, Addr);
+       Value |= M68k::swapWord<value_t>(static_cast<value_t>(Addr));
+       return;
+     }
+@@ -164,6 +203,10 @@
+   const MCOperand &MCO = MI.getOperand(OpIdx);
+   if (MCO.isImm()) {
+     using value_t = typename select_uint_t<Size>::type;
++    // A literal PC-relative displacement is signed, like the (d16,An) form.
++    // (The asm parser already limits constant branch targets to this range.)
++    if (Size <= 16)
++      checkDisplacement(MI, OpIdx, Size, MCO.getImm());
+     Value |= M68k::swapWord<value_t>(static_cast<value_t>(MCO.getImm()));
+   } else if (MCO.isExpr()) {
+     const MCExpr *Expr = MCO.getExpr();
+@@ -283,6 +326,21 @@
+                     << "(" << MI.getOpcode() << ")\n");
+   (void)MCII;
+ 
++  // LINK's displacement goes through the generic operand path, which keeps
++  // only the low 16 (LINK.W) or 32 (LINK.L) bits. A truncated LINK.W
++  // displacement can move SP up instead of down.
++  if (MI.getOpcode() == M68k::LINK16 || MI.getOpcode() == M68k::LINK32) {
++    const MCOperand &Disp = MI.getOperand(1);
++    int64_t Val = 0;
++    bool Known = Disp.isImm();
++    if (Known)
++      Val = Disp.getImm();
++    else if (Disp.isExpr())
++      Known = Disp.getExpr()->evaluateAsAbsolute(Val);
++    if (Known)
++      checkDisplacement(MI, 1, MI.getOpcode() == M68k::LINK16 ? 16 : 32, Val);
++  }
++
+   // Try using the new method first.
+   APInt EncodedInst(16, 0U);
+   APInt Scratch(64, 0U); // One APInt word is enough.

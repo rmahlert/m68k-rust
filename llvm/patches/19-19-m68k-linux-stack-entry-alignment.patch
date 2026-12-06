@@ -1,0 +1,66 @@
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -63,11 +63,6 @@
+   M68kInstrInfo InstrInfo;
+   M68kFrameLowering FrameLowering;
+   M68kTargetLowering TLInfo;
+-
+-  /// The minimum alignment known to hold of the stack frame on
+-  /// entry to the function and which must be maintained by every function.
+-  unsigned stackAlignment = 8;
+-
+ 
+ public:
+   /// This constructor initializes the data members to match that
+@@ -135,8 +130,11 @@
+ 
+   unsigned getJumpTableEncoding() const;
+ 
+-  /// TODO this must be controlled by options like -malign-int and -mshort
+-  Align getStackAlignment() const { return Align(stackAlignment); }
++  /// The GNU/Linux ABI guarantees word alignment at entry (S16).
++  /// Preferred call-site alignment is not a guarantee from external callers.
++  Align getStackAlignment() const {
++    return Align(getTargetTriple().isOSLinux() ? 2 : 8);
++  }
+ 
+   /// getSlotSize - Stack slot size in bytes.
+   unsigned getSlotSize() const { return 4; }
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.cpp b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+--- a/llvm/lib/Target/M68k/M68kSubtarget.cpp
++++ b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+@@ -100,8 +100,6 @@
+   // Initialize scheduling itinerary for the specified CPU.
+   InstrItins = getInstrItineraryForCPU(CPUName);
+ 
+-  stackAlignment = 8;
+-
+   return *this;
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1337,18 +1337,10 @@
+                                                 SelectionDAG &DAG) const {
+   const TargetFrameLowering &TFI = *Subtarget.getFrameLowering();
+   unsigned StackAlignment = TFI.getStackAlignment();
+-  uint64_t AlignMask = StackAlignment - 1;
+-  int64_t Offset = StackSize;
++  // The return address is included when aligning the call frame. The ABI
++  // stack boundary may be smaller than that four-byte slot.
+   unsigned SlotSize = Subtarget.getSlotSize();
+-  if ((Offset & AlignMask) <= (StackAlignment - SlotSize)) {
+-    // Number smaller than 12 so just add the difference.
+-    Offset += ((StackAlignment - SlotSize) - (Offset & AlignMask));
+-  } else {
+-    // Mask out lower bits, add stackalignment once plus the 12 bytes.
+-    Offset =
+-        ((~AlignMask) & Offset) + StackAlignment + (StackAlignment - SlotSize);
+-  }
+-  return Offset;
++  return alignTo(uint64_t(StackSize) + SlotSize, StackAlignment) - SlotSize;
+ }
+ 
+ /// Check whether the call is eligible for tail call optimization. Targets

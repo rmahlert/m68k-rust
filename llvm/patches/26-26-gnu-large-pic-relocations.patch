@@ -1,0 +1,37 @@
+diff --git a/llvm/lib/Target/M68k/M68kMCInstLower.cpp b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+--- a/llvm/lib/Target/M68k/M68kMCInstLower.cpp
++++ b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+@@ -170,6 +170,33 @@
+       OutMI.addOperand(MCOp.value());
+   }
+ 
++  // Both the global-base-register pass (ordinary globals) and SelectionDAG
++  // (e.g. TLS) materialize the GOT base with LEA32q. Widen its *encoding*,
++  // not its relocation kind or the offsets of individual GOT/TLS entries.
++  // Keeping CALLq until emission also retains its call regmask and SP use.
++  if ((Opcode == M68k::LEA32q || Opcode == M68k::CALLq) &&
++      TM.getRelocationModel() == Reloc::PIC_ &&
++      TM.getCodeModel() == CodeModel::Large &&
++      TM.getTargetTriple().isOSLinux() &&
++      TM.getTargetTriple().getEnvironment() == Triple::GNU &&
++      MF.getSubtarget<M68kSubtarget>().atLeastM68020()) {
++    if (Opcode == M68k::LEA32q) {
++      const MachineOperand &Disp = MI->getOperand(1);
++      if (Disp.isSymbol() && Disp.getTargetFlags() == M68kII::MO_GOTPCREL &&
++          StringRef(Disp.getSymbolName()) == "_GLOBAL_OFFSET_TABLE_") {
++        OutMI.setOpcode(M68k::LEA32L);
++        OutMI.addOperand(MCOperand::createReg(M68k::NoRegister));
++        OutMI.addOperand(MCOperand::createImm(1));
++      }
++    } else {
++      const MachineOperand &Dst = MI->getOperand(0);
++      if ((Dst.isGlobal() || Dst.isSymbol()) &&
++          (Dst.getTargetFlags() == M68kII::MO_NO_FLAG ||
++           Dst.getTargetFlags() == M68kII::MO_PLT))
++        OutMI.setOpcode(M68k::BSR32);
++    }
++  }
++
+   // TAILJMPj, TAILJMPq - Lower to the correct jump instructions.
+   if (Opcode == M68k::TAILJMPj || Opcode == M68k::TAILJMPq) {
+     assert(OutMI.getNumOperands() == 1 && "Unexpected number of operands");

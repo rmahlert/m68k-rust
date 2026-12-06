@@ -1,0 +1,98 @@
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -19,6 +19,8 @@
+ #include "M68kSubtarget.h"
+ 
+ #include "llvm/ADT/SmallSet.h"
++#include "llvm/ADT/SmallString.h"
++#include "llvm/BinaryFormat/Dwarf.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+@@ -28,6 +30,7 @@
+ #include "llvm/IR/Function.h"
+ #include "llvm/Support/Alignment.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Support/LEB128.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Target/TargetOptions.h"
+ 
+@@ -512,7 +515,7 @@
+   //        REG < 64                    => DW_CFA_offset + Reg
+   //        ELSE                        => DW_CFA_offset_extended
+ 
+-  uint64_t NumBytes = 0;
++  uint64_t NumBytes = 0, LinkBytes = 0;
+   // The CFA is above the frame; register saves are below the CFA.
+   const int Slot = SlotSize;
+ 
+@@ -535,6 +538,7 @@
+     // Update the frame offset adjustment.
+     MFI.setOffsetAdjustment(-NumBytes);
+ 
++    LinkBytes = NumBytes;
+     BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK16))
+         .addReg(M68k::WA6, RegState::Kill)
+         .addImm(-NumBytes)
+@@ -647,11 +651,22 @@
+   // present. The ordinary SP-based save is one displacement MOVEM, not a
+   // sequence of pushes. Its FI identifies the start of the whole transfer;
+   // the hardware mask, not the order of CSI entries, assigns individual slots.
+-  if (NeedsDwarfCFI && !HasFP && !PushedRegs && MBBI != MBB.end() &&
++  if (NeedsDwarfCFI && (!HasFP || STI.getTargetTriple().isOSLinux()) &&
++      !PushedRegs && MBBI != MBB.end() &&
+       MBBI->getFlag(MachineInstr::FrameSetup) &&
+       MBBI->getOpcode() == M68k::MOVM32pm && MBBI->getOperand(1).isFI()) {
+     int FI = MBBI->getOperand(1).getIndex();
+     int64_t Offset = MFI.getObjectOffset(FI) + MBBI->getOperand(0).getImm();
++    // FI elimination uses FP for fixed slots, and the aligned SP (or BP)
++    // for a non-fixed slot in a realigned frame. Mirror that choice here.
++    bool AlignedBase = HasFP && FI >= 0 && TRI->hasStackRealignment(MF);
++    if (HasFP) {
++      Register FrameReg;
++      Offset = getFrameIndexReference(MF, FI, FrameReg).getFixed() +
++               MBBI->getOperand(0).getImm();
++      if (!AlignedBase)
++        Offset -= 2 * Slot; // CFA = FP + saved FP + return address.
++    }
+     unsigned Mask = MBBI->getOperand(2).getImm();
+     auto AfterSave = std::next(MBBI);
+     for (unsigned Bit = 0; Mask; ++Bit, Mask >>= 1) {
+@@ -659,8 +674,34 @@
+         continue;
+       MCRegister Reg = M68kII::getMaskedSpillRegister(Bit);
+       int DwarfReg = TRI->getDwarfRegNum(Reg, /*isEH=*/true);
+-      BuildCFI(MBB, AfterSave, DL,
+-               MCCFIInstruction::createOffset(nullptr, DwarfReg, Offset));
++      if (AlignedBase) {
++        // Saved at alignDown(FP - LINK allocation, MaxAlign) + Offset.
++        // The gap introduced by AND is not a constant CFA displacement.
++        SmallString<32> Expr, CFI;
++        uint8_t B[16];
++        Expr.push_back(dwarf::DW_OP_breg0 +
++                       TRI->getDwarfRegNum(MachineFramePtr, /*isEH=*/true));
++        Expr.append(B, B + encodeSLEB128(-int64_t(LinkBytes), B));
++        Expr.push_back(dwarf::DW_OP_consts);
++        Expr.append(B, B + encodeSLEB128(-int64_t(MaxAlign), B));
++        Expr.push_back(dwarf::DW_OP_and);
++        if (Offset >= 0) {
++          Expr.push_back(dwarf::DW_OP_plus_uconst);
++          Expr.append(B, B + encodeULEB128(Offset, B));
++        } else {
++          Expr.push_back(dwarf::DW_OP_consts);
++          Expr.append(B, B + encodeSLEB128(Offset, B));
++          Expr.push_back(dwarf::DW_OP_plus);
++        }
++        CFI.push_back(dwarf::DW_CFA_expression);
++        CFI.append(B, B + encodeULEB128(DwarfReg, B));
++        CFI.append(B, B + encodeULEB128(Expr.size(), B));
++        CFI.append(Expr);
++        BuildCFI(MBB, AfterSave, DL,
++                 MCCFIInstruction::createEscape(nullptr, CFI.str()));
++      } else
++        BuildCFI(MBB, AfterSave, DL,
++                 MCCFIInstruction::createOffset(nullptr, DwarfReg, Offset));
+       Offset += SlotSize;
+     }
+   }

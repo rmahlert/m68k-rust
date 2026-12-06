@@ -1,0 +1,63 @@
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -522,7 +522,8 @@
+   //        ELSE                        => DW_CFA_offset_extended
+ 
+   uint64_t NumBytes = 0;
+-  int stackGrowth = -SlotSize;
++  // The CFA is above the frame; register saves are below the CFA.
++  const int Slot = SlotSize;
+ 
+   if (HasFP) {
+     // Calculate required stack adjustment.
+@@ -553,14 +554,14 @@
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
+       BuildCFI(MBB, MBBI, DL,
+-               MCCFIInstruction::cfiDefCfaOffset(nullptr, 2 * stackGrowth));
++               MCCFIInstruction::cfiDefCfaOffset(nullptr, 2 * Slot));
+ 
+       // Change the rule for the FramePtr to be an "offset" rule.
+       int DwarfFramePtr = TRI->getDwarfRegNum(MachineFramePtr, true);
+       assert(DwarfFramePtr > 0);
+       BuildCFI(MBB, MBBI, DL,
+                MCCFIInstruction::createOffset(nullptr, DwarfFramePtr,
+-                                              2 * stackGrowth));
++                                              -2 * Slot));
+     }
+ 
+     if (NeedsDwarfCFI) {
+@@ -581,7 +582,7 @@
+ 
+   // Skip the callee-saved push instructions.
+   bool PushedRegs = false;
+-  int StackOffset = 2 * stackGrowth;
++  int CfaOffset = Slot; // Entry CFA = SP + the return address slot.
+ 
+   while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
+          MBBI->getOpcode() == M68k::PUSH32r) {
+@@ -592,9 +593,9 @@
+       // Mark callee-saved push instruction.
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
++      CfaOffset += Slot;
+       BuildCFI(MBB, MBBI, DL,
+-               MCCFIInstruction::cfiDefCfaOffset(nullptr, StackOffset));
+-      StackOffset += stackGrowth;
++               MCCFIInstruction::cfiDefCfaOffset(nullptr, CfaOffset));
+     }
+   }
+ 
+@@ -642,9 +643,8 @@
+     if (!HasFP && NumBytes) {
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
+-      BuildCFI(
+-          MBB, MBBI, DL,
+-          MCCFIInstruction::cfiDefCfaOffset(nullptr, -StackSize + stackGrowth));
++      BuildCFI(MBB, MBBI, DL,
++               MCCFIInstruction::cfiDefCfaOffset(nullptr, StackSize + Slot));
+     }
+ 
+     // Emit DWARF info specifying the offsets of the callee-saved registers.

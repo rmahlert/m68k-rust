@@ -1,0 +1,37 @@
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -590,7 +590,8 @@
+ }
+ 
+ // $dreg <- $dreg op $dreg
+-class MxDiMuOp_DD_Long<string MN, SDNode NODE, bits<10> CMD, bit SIGNED = false>
++class MxDiMuOp_DD_Long<string MN, SDNode NODE, bits<10> CMD, bit SIGNED = false,
++                       dag LowReg = (descend 0b000)>
+     : MxInst<(outs MxDRD32:$dst), (ins MxDRD32:$src, MxDRD32:$opd), MN#"\t$opd, $dst",
+              [(set i32:$dst, CCR, (NODE i32:$src, i32:$opd))]> {
+   let Inst = (ascend
+@@ -601,8 +602,8 @@
+       (operand "$dst", 3),
+       !if(SIGNED, 0b1, 0b0),
+       /*SIZE*/0b0, 0b0000000,
+-      // Dr REGISTER
+-      0b000)
++      // For quotient-only DIV.L, Dr must match Dq or it receives the remainder.
++      LowReg)
+   );
+ }
+ 
+@@ -633,8 +634,10 @@
+ 
+ defm DIV : MxDiMuOp<"div", 0x8>;
+ 
+-def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true>;
+-def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false>;
++def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true,
++                                  (operand "$dst", 3)>;
++def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false,
++                                  (operand "$dst", 3)>;
+ 
+ // This is used to cast immediates to 16-bits for operations which don't
+ // support smaller immediate sizes.

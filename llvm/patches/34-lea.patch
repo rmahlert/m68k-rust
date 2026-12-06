@@ -1,0 +1,15 @@
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -531,6 +531,12 @@
+ def LEA32 # AM : MxLEA<!cast<MxOpBundle>("MxOp32AddrMode_"#AM),
+                        !cast<MxEncMemOp>("MxMoveSrcOpEnc_"#AM)>;
+ 
++// (An) is a control addressing mode, so "lea (An), Am" is legal (M68000 PRM,
++// LEA). It is for the assembler, disassembler and inline asm only: MxCP_ARI
++// has no root nodes, and code generation copies an address with MOVEA.
++let Pattern = [(null_frag)] in
++def LEA32j : MxLEA<MxOp32AddrMode_j, MxMoveSrcOpEnc_j>;
++
+ //===----------------------------------------------------------------------===//
+ // LINK/UNLK
+ //===----------------------------------------------------------------------===//

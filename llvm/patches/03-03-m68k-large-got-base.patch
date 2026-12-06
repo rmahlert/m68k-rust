@@ -1,0 +1,96 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index e32fa8a23075469022408cfbf978442e4deed229..b5a7b3227443966cb1eb72d5c4bd44259e232f41 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -770,6 +770,17 @@ void M68kDAGToDAGISel::Select(SDNode *Node) {
+   case ISD::GLOBAL_OFFSET_TABLE: {
+     SDValue GOT = CurDAG->getTargetExternalSymbol(
+         "_GLOBAL_OFFSET_TABLE_", MVT::i32, M68kII::MO_GOTPCREL);
++    // In a large static executable the GOT need not be within d16(PC).
++    // Use a full-extension LEA with a long base displacement and no index.
++    if (Subtarget->atLeastM68020() &&
++        TM.getRelocationModel() == Reloc::Static &&
++        TM.getCodeModel() == CodeModel::Large) {
++      SDValue NoIndex = CurDAG->getRegister(M68k::NoRegister, MVT::i16);
++      SDValue Scale = CurDAG->getTargetConstant(1, DL, MVT::i8);
++      ReplaceNode(Node, CurDAG->getMachineNode(M68k::LEA32L, DL, MVT::i32,
++                                               GOT, NoIndex, Scale));
++      return;
++    }
+     MachineSDNode *Res =
+         CurDAG->getMachineNode(M68k::LEA32q, DL, MVT::i32, GOT);
+     ReplaceNode(Node, Res);
+diff --git a/llvm/lib/Target/M68k/M68kInstrFormats.td b/llvm/lib/Target/M68k/M68kInstrFormats.td
+index fcd622cf708674bcddd38d74706a8ab988d9b8bc..e34d97999b77df41ee57cd0f57624a51256356f1 100644
+--- a/llvm/lib/Target/M68k/M68kInstrFormats.td
++++ b/llvm/lib/Target/M68k/M68kInstrFormats.td
+@@ -234,7 +234,7 @@ class MxEncAddrMode_l<string opnd_name> : MxEncMemOp {
+ 
+   let Supplement = MxEncFullExt<opnd_name#".index", opnd_name#".disp",
+                                 opnd_name#".scale",
+-                                /*BDSize=*/4, /*BDEncoder=*/"encodePCRelImm<32>",
++                                /*BDSize=*/4, /*BDEncoder=*/"encodePCRelImm<32, 2>",
+                                 /*BDDecoder=*/"DecodeImm32",
+                                 /*W/L=*/true>.Value;
+ }
+@@ -245,7 +245,7 @@ class MxEncAddrMode_L<string opnd_name> : MxEncMemOp {
+ 
+   let Supplement = MxEncFullExt<opnd_name#".index", opnd_name#".disp",
+                                 opnd_name#".scale",
+-                                /*BDSize=*/4, /*BDEncoder=*/"encodePCRelImm<32>",
++                                /*BDSize=*/4, /*BDEncoder=*/"encodePCRelImm<32, 2>",
+                                 /*BDDecoder=*/"DecodeImm32",
+                                 /*W/L=*/false>.Value;
+ }
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+index fd05cd871b6b0506a1d75e5d136b2245773b2064..f5627564e3f39c31ac8ea6cc69cd4a1bda4d99a3 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -54,7 +54,7 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
+                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                       const MCSubtargetInfo &STI) const;
+ 
+-  template <unsigned Size>
++  template <unsigned Size, unsigned PCAdjustment = 0>
+   void encodePCRelImm(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                       const MCSubtargetInfo &STI) const;
+@@ -156,7 +156,7 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
+   }
+ }
+ 
+-template <unsigned Size>
++template <unsigned Size, unsigned PCAdjustment>
+ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+                                        unsigned InsertPos, APInt &Value,
+                                        SmallVectorImpl<MCFixup> &Fixups,
+@@ -169,9 +169,13 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+     const MCExpr *Expr = MCO.getExpr();
+     unsigned InsertByte = getBytePosition<Size>(InsertPos);
+ 
++    // A full-extension PC base displacement starts two bytes after the
++    // extension word used as the architectural PC. ELF subtracts the field
++    // address P, so add that distance to A in S + A - P. A long branch's
++    // displacement starts at its architectural PC and needs no adjustment.
++    int LabelOffset = PCAdjustment;
+     // Special handlings for sizes smaller than a word.
+     if (Size < 16) {
+-      int LabelOffset = 0;
+       if (InsertPos < 16)
+         // If the patch point is at the first word, PC is pointing at the
+         // next word.
+@@ -180,11 +184,10 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+         // Otherwise the PC is pointing at the first byte of this word.
+         // So we need to consider the offset between PC and the fixup byte.
+         LabelOffset = 1;
+-
+-      if (LabelOffset)
+-        Expr = MCBinaryExpr::createAdd(
+-            Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx);
+     }
++    if (LabelOffset)
++      Expr = MCBinaryExpr::createAdd(
++          Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx);
+ 
+     addFixup(Fixups, InsertByte, Expr, MCFixup::getDataKindForSize(Size / 8),
+              true);

@@ -1,0 +1,47 @@
+--- a/src/ioctl/linux.rs
++++ b/src/ioctl/linux.rs
+@@ -51,7 +51,9 @@
+     target_arch = "riscv32",
+     target_arch = "riscv64",
+     target_arch = "loongarch64",
+-    target_arch = "csky"
++    target_arch = "csky",
++    // m68k uses the generic encoding (asm-generic/ioctl.h).
++    target_arch = "m68k"
+ ))]
+ mod consts {
+     use super::Opcode;
+--- a/src/backend/libc/param/auxv.rs
++++ b/src/backend/libc/param/auxv.rs
+@@ -10,7 +10,9 @@
+     all(target_os = "android", target_pointer_width = "64"),
+     target_os = "linux",
+ ))]
+-weak!(fn getauxval(c::c_ulong) -> *mut c::c_void);
++// glibc declares `unsigned long getauxval(unsigned long)`. Declaring a pointer return reads the wrong register on
++// m68k, where integers return in %d0 and pointers in %a0 (without this, linux_execfn() returned "", and AT_HWCAP, AT_HWCAP2 and AT_MINSIGSTKSZ were read from %a0 too).
++weak!(fn getauxval(c::c_ulong) -> c::c_ulong);
+ 
+ #[inline]
+ pub(crate) fn page_size() -> usize {
+@@ -60,7 +62,7 @@
+ #[inline]
+ pub(crate) fn linux_execfn() -> &'static CStr {
+     if let Some(libc_getauxval) = getauxval.get() {
+-        unsafe { CStr::from_ptr(libc_getauxval(c::AT_EXECFN).cast()) }
++        unsafe { CStr::from_ptr(libc_getauxval(c::AT_EXECFN) as usize as *const c::c_char) }
+     } else {
+         cstr!("")
+     }
+--- a/build.rs
++++ b/build.rs
+@@ -164,6 +164,9 @@
+     // These platforms have a 32-bit `time_t`.
+     if libc
+         && (arch == "arm"
++            // m68k glibc also has a 32-bit `time_t` and the `__*64` entry points (without this,
++            // a 12-byte Timespec was passed where glibc reads an 8-byte timespec)
++            || arch == "m68k"
+             || arch == "powerpc"
+             || arch == "mips"
+             || arch == "sparc"

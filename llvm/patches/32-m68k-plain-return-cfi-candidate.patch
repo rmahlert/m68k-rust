@@ -1,0 +1,71 @@
+diff --git a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+--- a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
++++ b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+@@ -20,7 +20,9 @@
+ #include "M68kMachineFunction.h"
+ #include "MCTargetDesc/M68kInstPrinter.h"
+ #include "TargetInfo/M68kTargetInfo.h"
+ 
++#include "llvm/BinaryFormat/Dwarf.h"
++#include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/MC/TargetRegistry.h"
+ 
+ using namespace llvm;
+@@ -173,6 +175,32 @@
+   return AsmPrinter::PrintAsmMemoryOperand(MI, OpNo, ExtraCode, OS);
+ }
+ 
++// Match the final instructions, not the RET pseudo. Nonzero-pop RET can
++// also expand to RTS, but has intervening return-address/stack adjustments.
++static bool isPlainUnlinkedReturn(const MachineInstr &MI) {
++  if (MI.getOpcode() != M68k::RTS)
++    return false;
++  const MachineInstr *Prev = MI.getPrevNode();
++  if (!Prev || Prev->getOpcode() != M68k::UNLK ||
++      !Prev->getFlag(MachineInstr::FrameDestroy) ||
++      Prev->getOperand(0).getReg() != M68k::A6)
++    return false;
++
++  const MachineFunction &MF = *MI.getParent()->getParent();
++  const Function &F = MF.getFunction();
++  const Triple &TT = MF.getTarget().getTargetTriple();
++  const MachineFrameInfo &Frame = MF.getFrameInfo();
++  const auto *Info = MF.getInfo<M68kMachineFunctionInfo>();
++  // LINK/UNLK handle A6 separately from CSI. Do not inherit stale spill
++  // rules (notably expressions using A6) after restoring that register.
++  return TT.isOSLinux() && TT.getEnvironment() == Triple::GNU &&
++         F.getCallingConv() == CallingConv::C &&
++         F.getUWTableKind() == UWTableKind::Async && !MF.hasInlineAsm() &&
++         Frame.isCalleeSavedInfoValid() && Frame.getCalleeSavedInfo().empty() &&
++         !Frame.shouldRealignStack() && !Frame.hasVarSizedObjects() &&
++         !Info->getRestoreBasePointer() && !Info->getTCReturnAddrDelta();
++}
++
+ void M68kAsmPrinter::emitInstruction(const MachineInstr *MI) {
+   M68k_MC::verifyInstructionPredicates(MI->getOpcode(),
+                                        getSubtargetInfo().getFeatureBits());
+@@ -196,6 +224,24 @@
+   MCInst TmpInst0;
+   MCInstLowering->Lower(MI, TmpInst0);
++  const bool ReturnRow = isPlainUnlinkedReturn(*MI) &&
++                         OutStreamer->hasUnfinishedDwarfFrameInfo();
++  if (ReturnRow) {
++    // One instruction, in one open FDE. Save the *actual* incoming row;
++    // a landing pad can follow this return in physical layout. Emit after
++    // machine CFI fixup, without changing its view of any block boundary.
++    OutStreamer->emitCFIRememberState({});
++    // GNU m68k columns A7=15, A6=14; both operands are one-byte ULEBs.
++    // Emit def_cfa as an escape: the frozen MC object writer does not
++    // stack its running CFAOffset when encoding remember/restore. A local
++    // change must not alter how a later relative directive is encoded.
++    static constexpr char ReturnCFA[] = {dwarf::DW_CFA_def_cfa, 15, 4};
++    OutStreamer->emitCFIEscape(StringRef(ReturnCFA, sizeof(ReturnCFA)));
++    OutStreamer->emitCFISameValue(14);
++    // PC (column 24) retains its CIE rule, memory at CFA-4.
++  }
+   OutStreamer->emitInstruction(TmpInst0, getSubtargetInfo());
++  if (ReturnRow)
++    OutStreamer->emitCFIRestoreState({});
+ }
+ 
+ void M68kAsmPrinter::emitFunctionBodyStart() {}

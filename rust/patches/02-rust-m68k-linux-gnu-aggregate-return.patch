@@ -1,0 +1,289 @@
+Subject: Classify ordinary GNU/Linux m68k C record results
+
+Base: rustc 6905905bb. Frontend only; no target spec or LLVM changes.
+GCC 15.2, -O2 -m68040, default register-struct-return: a record wrapping
+unsigned char[N] returned in data registers for N=1,2,4,8 out of 1..16.
+For a quick independent caller/callee check, substitute a typedef for T:
+
+    extern T src, dst, get(void);
+    T make(void) { return src; }
+    void save(void) { dst = get(); }
+
+A four-byte record containing char[3] and a byte, or a union of char[3]
+and int, uses A1; four bytes of char[4] use D0. A packed double wrapper
+uses FP0 with -mhard-float, D0:D1 with -msoft-float. A float union uses
+D0 even with -mhard-float. An empty GNU C record uses A1, unlike void.
+Zero-length array fields are fixed-size GCC extensions, not flexible
+array members: { float f; char tail[]; } uses A1 in GCC and must not be
+modeled by substituting a Rust [u8; 0] and assuming this ABI matches.
+
+This models ordinary C records, not PCC convention, bit-fields, SIMD,
+_Complex, or language-specific enum layouts. It leaves scalar float IR
+to the backend (in particular, Default is not an alias for Hard).
+The sret classification does not implement GNU A1 placement or the
+callee's A0 result address; those require independent backend checks.
+
+diff --git a/tests/codegen-llvm/m68k-linux-gnu-aggregate-return.rs b/tests/codegen-llvm/m68k-linux-gnu-aggregate-return.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/codegen-llvm/m68k-linux-gnu-aggregate-return.rs
+@@ -0,0 +1,112 @@
++//@ revisions: gnu bare
++//@ add-minicore
++//@ needs-llvm-components: m68k
++//@[gnu] compile-flags: --target m68k-unknown-linux-gnu
++//@[bare] compile-flags: --target m68k-unknown-none-elf
++//@ compile-flags: -Cno-prepopulate-passes -Copt-level=1
++
++#![feature(no_core)]
++#![no_core]
++#![crate_type = "lib"]
++#![allow(improper_ctypes, improper_ctypes_definitions)]
++
++extern crate minicore;
++
++#[repr(C)]
++pub struct Bytes<const N: usize>([u8; N]);
++#[repr(C)]
++pub struct Pair(u32, u32);
++#[repr(C)]
++pub struct Triple(u32, u32, u32);
++#[repr(C)]
++pub struct Float(f32);
++#[repr(C, packed)]
++pub struct PackedDouble(f64);
++#[repr(C)]
++pub struct Nested([Float; 1]);
++#[repr(C)]
++pub struct TwoFloats(f32, f32);
++#[repr(C)]
++pub struct WithEmpty([u8; 0], Float);
++#[repr(C)]
++pub struct Empty {}
++#[repr(C)]
++pub union FloatUnion { f: f32 }
++#[repr(C)]
++pub struct Ptr(*const u8);
++#[repr(transparent)]
++pub struct TransparentPtr(*const u8);
++#[repr(C)]
++pub struct BlockMember([u8; 3], u8);
++#[repr(C)]
++pub union BlockUnion { a: [u8; 3], i: u32 }
++#[repr(C, packed)]
++pub struct PackedFive(u8, f32);
++#[repr(C, align(8))]
++pub struct PaddedFloat(f32);
++
++macro_rules! forward {
++    ($name:ident, $foreign:ident, $ty:ty) => {
++        #[no_mangle]
++        pub extern "C" fn $name() -> $ty {
++            extern "C" { fn $foreign() -> $ty; }
++            unsafe { $foreign() }
++        }
++    };
++}
++
++// gnu-DAG: i8 @one()
++// gnu-DAG: i16 @two()
++// gnu-DAG: i32 @four()
++// gnu-DAG: i64 @eight()
++// gnu-DAG: void @three(ptr {{[^)]*}}sret(
++// gnu-DAG: i64 @pair()
++// gnu-DAG: call {{[^@]*}}i64 @get_pair()
++// gnu-DAG: void @triple(ptr {{[^)]*}}sret(
++// gnu-DAG: call void @get_triple(ptr {{[^)]*}}sret(
++// bare-DAG: void @pair(ptr {{[^)]*}}sret(
++// bare-DAG: void @triple(ptr {{[^)]*}}sret(
++forward!(one, get_one, Bytes<1>);
++forward!(two, get_two, Bytes<2>);
++forward!(four, get_four, Bytes<4>);
++forward!(eight, get_eight, Bytes<8>);
++forward!(three, get_three, Bytes<3>);
++forward!(pair, get_pair, Pair);
++forward!(triple, get_triple, Triple);
++
++// Keep scalar float IR at the boundary; LLVM selects the hard/soft result registers.
++// gnu-DAG: float @single()
++// gnu-DAG: double @packed_double()
++// gnu-DAG: float @nested()
++// gnu-DAG: float @with_empty()
++// gnu-DAG: i64 @two_floats()
++// gnu-DAG: i64 @padded_float()
++// gnu-DAG: i32 @float_union()
++// gnu-DAG: i32 @ptr_record()
++// gnu-DAG: ptr @transparent_ptr()
++// gnu-DAG: void @packed_five(ptr {{[^)]*}}sret(
++// gnu-DAG: void @block_member(ptr {{[^)]*}}sret(
++// gnu-DAG: void @block_union(ptr {{[^)]*}}sret(
++// gnu-DAG: void @empty(ptr {{[^)]*}}sret(
++// gnu-DAG: void @unit()
++forward!(single, get_single, Float);
++forward!(packed_double, get_packed_double, PackedDouble);
++forward!(nested, get_nested, Nested);
++forward!(with_empty, get_with_empty, WithEmpty);
++forward!(two_floats, get_two_floats, TwoFloats);
++forward!(padded_float, get_padded_float, PaddedFloat);
++forward!(float_union, get_float_union, FloatUnion);
++forward!(ptr_record, get_ptr_record, Ptr);
++forward!(transparent_ptr, get_transparent_ptr, TransparentPtr);
++forward!(packed_five, get_packed_five, PackedFive);
++forward!(block_member, get_block_member, BlockMember);
++forward!(block_union, get_block_union, BlockUnion);
++forward!(empty, get_empty, Empty);
++forward!(unit, get_unit, ());
++
++// Rustic classification is a separate path even on the exact GNU target.
++// gnu-DAG: { i32, i32 } @rust_pair(
++#[no_mangle]
++pub fn rust_pair(x: u32, y: u32) -> Pair {
++    Pair(x, y)
++}
+diff --git a/compiler/rustc_target/src/callconv/m68k.rs b/compiler/rustc_target/src/callconv/m68k.rs
+--- a/compiler/rustc_target/src/callconv/m68k.rs
++++ b/compiler/rustc_target/src/callconv/m68k.rs
+@@ -1,6 +1,88 @@
+-use rustc_abi::TyAbiInterface;
++use std::hash::Hash;
++
++use rustc_abi::{
++    BackendRepr, CanonAbi, FieldsShape, Float, Primitive, Reg, Size, TyAbiInterface, TyAndLayout,
++};
++use rustc_data_structures::fx::FxHashMap;
+ 
+ use crate::callconv::{ArgAbi, FnAbi};
++use crate::spec::{Env, HasTargetSpec, Os};
++
++// A GCC record's size alone does not determine its mode. For example,
++// { char a[3]; char b; } is four bytes but has a block-mode member.
++fn gnu_record_reg<'a, Ty, C>(
++    cx: &C,
++    layout: TyAndLayout<'a, Ty>,
++    unions: &mut FxHashMap<Ty, Option<Reg>>,
++) -> Option<Reg>
++where
++    Ty: TyAbiInterface<'a, C> + Copy + Eq + Hash,
++{
++    let layout = layout.peel_transparent_wrappers_from_non_1zst(cx);
++    if layout.is_enum()
++        || layout.is_complex_number(cx)
++        || matches!(
++            layout.backend_repr,
++            BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. }
++        )
++    {
++        return None;
++    }
++    let integer = match layout.size.bytes() {
++        1 => Reg::i8(),
++        2 => Reg::i16(),
++        4 => Reg::i32(),
++        8 => Reg::i64(),
++        _ => return None,
++    };
++
++    match layout.fields {
++        FieldsShape::Primitive => match layout.backend_repr {
++            BackendRepr::Scalar(s) => match s.primitive() {
++                Primitive::Float(Float::F32) => Some(Reg::f32()),
++                Primitive::Float(Float::F64) => Some(Reg::f64()),
++                Primitive::Pointer(_) | Primitive::Int(..) => Some(integer),
++                _ => None,
++            },
++            _ => None,
++        },
++        FieldsShape::Array { count, .. } if count != 0 => {
++            let element = gnu_record_reg(cx, layout.field(cx, 0), unions)?;
++            Some(if count == 1 && element.size == layout.size { element } else { integer })
++        }
++        FieldsShape::Union(_) if layout.is_repr_c() => {
++            // Do not expand repeated overlapping union types exponentially.
++            if let Some(&reg) = unions.get(&layout.ty) {
++                return reg;
++            }
++            let reg = (0..layout.fields.count())
++                .all(|i| {
++                    let field = layout.field(cx, i);
++                    field.is_zst() || gnu_record_reg(cx, field, unions).is_some()
++                })
++                .then_some(integer);
++            unions.insert(layout.ty, reg);
++            reg
++        }
++        FieldsShape::Arbitrary { .. } if layout.is_repr_c() && layout.is_adt() => {
++            let mut result = integer;
++            for i in 0..layout.fields.count() {
++                let field = layout.field(cx, i);
++                if field.is_zst() {
++                    continue;
++                }
++                let reg = gnu_record_reg(cx, field, unions)?;
++                if layout.fields.offset(i) == Size::ZERO && field.size == layout.size {
++                    // Only a field occupying the entire record can carry a float
++                    // mode through it. Packed need not mean memory or integer.
++                    result = reg;
++                }
++            }
++            Some(result)
++        }
++        _ => None,
++    }
++}
+ 
+ fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
+     if ret.layout.is_aggregate() {
+@@ -31,10 +113,38 @@
+ 
+ pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+ where
+-    Ty: TyAbiInterface<'a, C> + Copy,
++    Ty: TyAbiInterface<'a, C> + Copy + Eq + Hash,
++    C: HasTargetSpec,
+ {
+-    if !fn_abi.ret.is_ignore() {
+-        classify_ret(&mut fn_abi.ret);
++    let spec = cx.target_spec();
++    let ret = &mut fn_abi.ret;
++    if fn_abi.conv == CanonAbi::C
++        && spec.os == Os::Linux
++        && spec.env == Env::Gnu
++        && spec.llvm_target == "m68k-unknown-linux-gnu"
++        && ret.layout.is_repr_c()
++        && ret.layout.is_sized()
++        && !ret.layout.is_uninhabited()
++        && {
++            let base = ret.layout.peel_transparent_wrappers_from_non_1zst(cx);
++            base.is_adt() && !base.is_enum() && base.is_repr_c() && base.is_aggregate()
++        }
++    {
++        if ret.is_ignore() {
++            // GNU empty record, not Rust unit / C void.
++            ret.make_indirect_from_ignore();
++        } else if ret.layout.pass_indirectly_in_non_rustic_abis(cx) {
++            ret.make_indirect();
++        } else if let Some(reg) = gnu_record_reg(cx, ret.layout, &mut FxHashMap::default()) {
++            // A float-mode record has the scalar float ABI. Keep float/double
++            // in IR: explicit Soft/Hard and legacy Default are backend choices.
++            ret.cast_to(reg);
++        } else {
++            // LLVM must place this sret pointer in A1 on GNU/Linux.
++            ret.make_indirect();
++        }
++    } else if !ret.is_ignore() {
++        classify_ret(ret);
+     }
+ 
+     for arg in fn_abi.args.iter_mut() {
+diff --git a/compiler/rustc_target/src/callconv/mod.rs b/compiler/rustc_target/src/callconv/mod.rs
+--- a/compiler/rustc_target/src/callconv/mod.rs
++++ b/compiler/rustc_target/src/callconv/mod.rs
+@@ -684,7 +684,7 @@
+ impl<'a, Ty> FnAbi<'a, Ty> {
+     pub fn adjust_for_foreign_abi<C>(&mut self, cx: &C, abi: ExternAbi)
+     where
+-        Ty: TyAbiInterface<'a, C> + Copy,
++        Ty: TyAbiInterface<'a, C> + Copy + Eq + std::hash::Hash,
+         C: HasDataLayout + HasTargetSpec + HasX86AbiOpt,
+     {
+         if abi == ExternAbi::X86Interrupt {

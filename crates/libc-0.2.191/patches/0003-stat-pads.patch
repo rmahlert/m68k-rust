@@ -1,0 +1,32 @@
+diff --git a/src/unix/linux_like/linux/gnu/b32/mod.rs b/src/unix/linux_like/linux/gnu/b32/mod.rs
+index e86b0c4..b6c1866 100644
+--- a/src/unix/linux_like/linux/gnu/b32/mod.rs
++++ b/src/unix/linux_like/linux/gnu/b32/mod.rs
+@@ -77,8 +77,12 @@ cfg_if! {
+             pub struct stat {
+                 pub st_dev: crate::dev_t,
+ 
+-                #[cfg(not(gnu_time_bits64))]
++                // glibc's pad is an unsigned short; m68k aligns the 4-byte field after it to 2, so the pad is
++                // 2 bytes there and 4 (with alignment padding) elsewhere.
++                #[cfg(all(not(gnu_time_bits64), not(target_arch = "m68k")))]
+                 __pad1: Padding<c_uint>,
++                #[cfg(all(not(gnu_time_bits64), target_arch = "m68k"))]
++                __pad1: Padding<c_ushort>,
+ 
+                 #[cfg(any(gnu_time_bits64, not(gnu_file_offset_bits64)))]
+                 pub st_ino: crate::ino_t,
+@@ -92,8 +96,12 @@ cfg_if! {
+ 
+                 pub st_rdev: crate::dev_t,
+ 
+-                #[cfg(not(gnu_time_bits64))]
++                // glibc's pad is an unsigned short; m68k aligns the 4-byte field after it to 2, so the pad is
++                // 2 bytes there and 4 (with alignment padding) elsewhere.
++                #[cfg(all(not(gnu_time_bits64), not(target_arch = "m68k")))]
+                 __pad2: Padding<c_uint>,
++                #[cfg(all(not(gnu_time_bits64), target_arch = "m68k"))]
++                __pad2: Padding<c_ushort>,
+ 
+                 pub st_size: off_t,
+ 

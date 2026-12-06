@@ -1,0 +1,11 @@
+--- a/build.rs
++++ b/build.rs
+@@ -83,6 +83,8 @@
+     match tgt_arch {
+         "armv5te" | "mips" | "mipsel" | "powerpc" | "riscv32imac" | "thumbv7em" | "thumbv7m"
+         | "thumbv8m.base" | "thumbv8m.main" | "armebv7r" | "armv7r" => atomics.has_64 = false,
++        // m68k: atomics up to 32 bits (max-atomic-width 32); no AtomicI64/AtomicU64 in core.
++        "m68k" => atomics.has_64 = false,
+         // These ARMv7 targets have 32-bit pointers and 64-bit atomics.
+         "armv7" | "armv7a" | "armv7s" => atomics.has_64 = true,
+         // "riscv32imc-unknown-none-elf" and "riscv32imac-unknown-none-elf" are

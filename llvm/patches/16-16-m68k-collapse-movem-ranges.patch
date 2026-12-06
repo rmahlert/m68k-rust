@@ -1,0 +1,140 @@
+diff --git a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+--- a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
++++ b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+@@ -43,8 +43,9 @@
+ 
+   unsigned Base;
+ 
+-  int Start;
+-  int Stop;
++  // Half-open byte range of the transfer; Mask == 0 denotes an empty chain.
++  int Start = 0;
++  int EndOffset = 0;
+ 
+   unsigned Mask;
+ 
+@@ -53,8 +54,7 @@
+ 
+ public:
+   MOVEMState()
+-      : Begin(nullptr), End(nullptr), Base(0), Start(INT_MIN), Stop(INT_MAX),
+-        Mask(0), Access(AccessTy::None) {}
++      : Begin(nullptr), End(nullptr), Base(0), Mask(0), Access(AccessTy::None) {}
+ 
+   void setBegin(MachineBasicBlock::iterator &MI) {
+     assert(Begin == nullptr);
+@@ -106,7 +106,10 @@
+     return Intermixed;
+   }
+ 
+-  bool update(int O, int M) {
++  bool update(int O, unsigned M) {
++    // ProcessMI admitted only d16 starts and nonempty 16-bit masks, so
++    // this exclusive end is representable even at the displacement limit.
++    int NewEnd = O + 4 * llvm::popcount(M);
+     if (Mask & M)
+       // We've already seen this register and are planning on collapsing it
+       // into a MOVEM. This cannot be done twice for the same register in the
+@@ -115,16 +118,17 @@
+     UpdateType Type = classifyUpdateByMask(M);
+     if (Type == Intermixed)
+       return false;
+-    if (Start == INT_MIN) {
+-      Start = Stop = O;
++    if (!Mask) {
++      Start = O;
++      EndOffset = NewEnd;
+       updateMask(M);
+       return true;
+-    } else if (Type == Descending && O == Start - 4) {
+-      Start -= 4;
++    } else if (Type == Descending && NewEnd == Start) {
++      Start = O;
+       updateMask(M);
+       return true;
+-    } else if (Type == Ascending && O == Stop + 4) {
+-      Stop += 4;
++    } else if (Type == Ascending && O == EndOffset) {
++      EndOffset = NewEnd;
+       updateMask(M);
+       return true;
+     }
+@@ -133,9 +137,7 @@
+   }
+ 
+   int getFinalOffset() const {
+-    assert(
+-        Start != INT_MIN &&
+-        "MOVEM in control mode should increment the address in each iteration");
++    assert(Mask && "empty MOVEM chain");
+     return Start;
+   }
+ 
+@@ -209,34 +211,31 @@
+   }
+ 
+   bool ProcessMI(MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+-                 MOVEMState &State, unsigned Mask, int Offset, unsigned Reg,
++                 MOVEMState &State, unsigned Mask, int64_t Offset, unsigned Reg,
+                  bool IsStore = false) {
+-    if (State.hasBase()) {
+-      // If current Type, Reg, Offset and Mask is in proper order  then
+-      // merge in the state
+-      MOVEMState Temp = State;
+-      if (State.isStore() == IsStore && State.getBase() == Reg &&
+-          State.update(Offset, Mask)) {
+-        return true;
+-        // Otherwise we Finish processing of the current MOVEM sequance and
+-        // start a new one
+-      } else {
+-        State = Temp;
+-        State.setEnd(MI);
+-        Finish(MBB, State);
+-        return ProcessMI(MBB, MI, State, Mask, Offset, Reg, IsStore);
+-      }
+-      // If this is the first instruction is sequance then initialize the State
+-    } else if (Reg == TRI->getStackRegister() ||
+-               Reg == TRI->getBaseRegister() ||
+-               Reg == TRI->getFrameRegister(*MBB.getParent())) {
+-      State.setBegin(MI);
+-      State.setBase(Reg);
+-      State.update(Offset, Mask);
+-      IsStore ? State.setStore() : State.setLoad();
+-      return true;
+-    }
+-    return false;
++    bool StackBase = Reg == TRI->getStackRegister() ||
++                     Reg == TRI->getBaseRegister() ||
++                     Reg == TRI->getFrameRegister(*MBB.getParent());
++    // Each original instruction evaluates its effective address afresh.
++    // A load of that base can change the next address. Keep such loads
++    // standalone, even as the last link; stores only read their base.
++    bool Eligible = StackBase && Mask && isUInt<16>(Mask) && isInt<16>(Offset) &&
++                    (IsStore || !(Mask & (1u << TRI->getSpillRegisterOrder(Reg))));
++    if (State.hasBase()) {
++      if (Eligible && State.isStore() == IsStore && State.getBase() == Reg &&
++          State.update(Offset, Mask))
++        return true;
++      State.setEnd(MI);
++      Finish(MBB, State);
++    }
++    if (!Eligible)
++      return false;
++
++    State.setBegin(MI);
++    State.setBase(Reg);
++    State.update(Offset, Mask);
++    IsStore ? State.setStore() : State.setLoad();
++    return true;
+   }
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override {
+@@ -252,7 +251,7 @@
+ 
+     unsigned Mask = 0;
+     unsigned Reg = 0;
+-    int Offset = 0;
++    int64_t Offset = 0;
+ 
+     for (auto &MBB : MF) {
+       auto MI = MBB.begin(), E = MBB.end();

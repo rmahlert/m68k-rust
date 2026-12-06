@@ -1,0 +1,19 @@
+diff --git a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+--- a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
++++ b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+@@ -94,10 +94,13 @@ public:
+   UpdateType classifyUpdateByMask(unsigned NewMask) const {
+     assert(NewMask && "Mask needs to select at least one register");
+ 
+-    if (NewMask > Mask) {
++    // MOVEM assigns successive words in register-bit order. A new mask
++    // must lie wholly above or wholly below the accumulated mask; a bit
++    // between two existing bits cannot be appended or prepended.
++    if (!Mask || llvm::bit_width(Mask) <= llvm::countr_zero(NewMask)) {
+       return Ascending;
+-    } else if (NewMask < Mask) {
++    } else if (llvm::bit_width(NewMask) <= llvm::countr_zero(Mask)) {
+       return Descending;
+     }
+ 
+     return Intermixed;

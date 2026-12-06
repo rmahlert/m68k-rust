@@ -1,0 +1,211 @@
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -94,6 +94,14 @@
+ 
+   bool isTargetELF() const { return getTargetTriple().isOSBinFormatELF(); }
+ 
++  // Only stock GNU/Linux ccc uses A1 for the hidden result and echoes it
++  // in A0. Other CCs can delegate to the C assignment table.
++  bool usesGNUSRet(CallingConv::ID CC) const {
++    const Triple &TT = getTargetTriple();
++    return CC == CallingConv::C && TT.isOSLinux() &&
++           TT.getEnvironment() == Triple::GNU;
++  }
++
+   /// Return true if the subtarget allows calls to immediate address.
+   bool isLegalToCallImmediateAddr() const;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.td b/llvm/lib/Target/M68k/M68kCallingConv.td
+--- a/llvm/lib/Target/M68k/M68kCallingConv.td
++++ b/llvm/lib/Target/M68k/M68kCallingConv.td
+@@ -80,6 +80,11 @@
+ ]>;
+ 
+ def CC_M68k_C : CallingConv<[
++  // Applies to fixed and variadic calls, independent of 'inreg'. The
++  // SelectionDAG lowering checks the A1 conflict with 'nest' before analysis.
++  CCIfSRet<CCIfSubtarget<"usesGNUSRet(State.getCallingConv())",
++                         CCAssignToReg<[A1]>>>,
++
+   /// Promote i1/i8/i16 arguments to i32.
+   CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
+ 
+@@ -88,8 +93,6 @@
+ 
+   /// Use registers only if 'inreg' used and the call is not vararg
+   CCIfNotVarArg<CCIfInReg<CCIfType<[i32], CCAssignToReg<[D0, D1]>>>>,
+-
+-  // TODO: Support for 'sret'
+ 
+   /// Otherwise, same as everything else.
+   CCDelegateTo<CC_M68k_Common>
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -299,26 +299,24 @@
+ 
+ enum StructReturnType { NotStructReturn, RegStructReturn, StackStructReturn };
+ 
+-static StructReturnType
+-callIsStructReturn(const SmallVectorImpl<ISD::OutputArg> &Outs) {
+-  if (Outs.empty())
++template <typename Arg>
++static StructReturnType getStructReturnType(const SmallVectorImpl<Arg> &Args,
++                                            bool GNU) {
++  if (GNU) {
++    if (llvm::none_of(Args, [](const Arg &A) { return A.Flags.isSRet(); }))
++      return NotStructReturn;
++    // CC assignment is sequential: a second request for A1 would otherwise
++    // fall through to a different location, depending on argument order.
++    if (llvm::any_of(Args, [](const Arg &A) { return A.Flags.isNest(); }))
++      report_fatal_error("M68k GNU C sret and nest both require A1");
++    return RegStructReturn;
++  }
++
++  // Preserve the legacy first-argument/inreg and callee-pop convention.
++  if (Args.empty())
+     return NotStructReturn;
+ 
+-  const ISD::ArgFlagsTy &Flags = Outs[0].Flags;
+-  if (!Flags.isSRet())
+-    return NotStructReturn;
+-  if (Flags.isInReg())
+-    return RegStructReturn;
+-  return StackStructReturn;
+-}
+-
+-/// Determines whether a function uses struct return semantics.
+-static StructReturnType
+-argsAreStructReturn(const SmallVectorImpl<ISD::InputArg> &Ins) {
+-  if (Ins.empty())
+-    return NotStructReturn;
+-
+-  const ISD::ArgFlagsTy &Flags = Ins[0].Flags;
++  const ISD::ArgFlagsTy &Flags = Args[0].Flags;
+   if (!Flags.isSRet())
+     return NotStructReturn;
+   if (Flags.isInReg())
+@@ -601,7 +599,8 @@
+   bool IsVarArg = CLI.IsVarArg;
+ 
+   MachineFunction &MF = DAG.getMachineFunction();
+-  StructReturnType SR = callIsStructReturn(Outs);
++  StructReturnType SR =
++      getStructReturnType(Outs, Subtarget.usesGNUSRet(CallConv));
+   bool IsSibcall = false;
+   M68kMachineFunctionInfo *MFI = MF.getInfo<M68kMachineFunctionInfo>();
+   // const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
+@@ -616,6 +615,20 @@
+   // FIXME Add tailcalls support
+ 
+   bool IsMustTail = CLI.CB && CLI.CB->isMustTailCall();
++  const Function &Caller = MF.getFunction();
++  bool CallerGNUSRet = Subtarget.usesGNUSRet(Caller.getCallingConv()) &&
++                       MFI->getSRetReturnReg();
++  if (IsMustTail && CallerGNUSRet) {
++    // The jump bypasses our epilogue. Only the callee can supply the A0
++    // echo, and it must echo *our* destination, not a replacement buffer.
++    const Value *Dest = CLI.CB->getArgOperandWithAttribute(Attribute::StructRet);
++    if (!Subtarget.usesGNUSRet(CallConv) || SR != RegStructReturn || !Dest ||
++        !llvm::any_of(Caller.args(), [&](const Argument &A) {
++          return A.hasStructRetAttr() && Dest->stripPointerCasts() == &A;
++        }))
++      report_fatal_error("M68k GNU C musttail cannot forward the caller's "
++                         "sret result pointer");
++  }
+   unsigned FPBytes = 0;
+   if (usesHardFloatBoundary()) {
+     // OrigRetTy survives softening of LLVM-generated libcalls. A tail jump
+@@ -641,8 +654,8 @@
+     // Check if it's really possible to do a tail call.
+     IsTailCall = IsEligibleForTailCallOptimization(
+         Callee, CallConv, IsVarArg, SR != NotStructReturn,
+-        MF.getFunction().hasStructRetAttr(), CLI.RetTy, Outs, OutVals, Ins,
+-        DAG);
++        CallerGNUSRet || Caller.hasStructRetAttr(), CLI.RetTy, Outs, OutVals,
++        Ins, DAG);
+ 
+     // Sibcalls are automatically detected tailcalls which do not require
+     // ABI changes.
+@@ -1039,6 +1052,7 @@
+     ArgTypes.emplace_back(Arg.getType());
+   M68kCCState CCInfo(ArgTypes, CCID, IsVarArg, MF, ArgLocs, *DAG.getContext());
+ 
++  StructReturnType SR = getStructReturnType(Ins, Subtarget.usesGNUSRet(CCID));
+   CCInfo.AnalyzeFormalArguments(Ins, CC_M68k);
+ 
+   unsigned LastVal = ~0U;
+@@ -1097,9 +1111,8 @@
+     if (CCID == CallingConv::Swift)
+       continue;
+ 
+-    // ABI require that for returning structs by value we copy the sret argument
+-    // into %D0 for the return. Save the argument into a virtual register so
+-    // that we can access it from the return points.
++    // Save the original destination across calls for the physical echo at
++    // each return (A0 for GNU C, D0 for the legacy convention).
+     if (Ins[i].Flags.isSRet()) {
+       unsigned Reg = MMFI->getSRetReturnReg();
+       if (!Reg) {
+@@ -1153,7 +1166,7 @@
+   } else {
+     MMFI->setBytesToPopOnReturn(0); // Callee pops nothing.
+     // If this is an sret function, the return should pop the hidden pointer.
+-    if (!canGuaranteeTCO(CCID) && argsAreStructReturn(Ins) == StackStructReturn)
++    if (!canGuaranteeTCO(CCID) && SR == StackStructReturn)
+       MMFI->setBytesToPopOnReturn(4);
+   }
+ 
+@@ -1249,9 +1262,8 @@
+   // Swift calling convention does not require we copy the sret argument
+   // into %d0 for the return, and SRetReturnReg is not set for Swift.
+ 
+-  // ABI require that for returning structs by value we copy the sret argument
+-  // into %D0 for the return. Save the argument into a virtual register so that
+-  // we can access it from the return points.
++  // Echo the original destination, not the current value of a caller-saved
++  // register (intervening calls may have overwritten it).
+   //
+   // Checking Function.hasStructRetAttr() here is insufficient because the IR
+   // may not have an explicit sret argument. If MFI.CanLowerReturn is
+@@ -1281,9 +1293,7 @@
+     SDValue Val = DAG.getCopyFromReg(RetOps[0], DL, SRetReg,
+                                      getPointerTy(MF.getDataLayout()));
+ 
+-    // ??? How will this work if CC does not use registers for args passing?
+-    // ??? What if I return multiple structs?
+-    unsigned RetValReg = M68k::D0;
++    unsigned RetValReg = Subtarget.usesGNUSRet(CCID) ? M68k::A0 : M68k::D0;
+     Chain = DAG.getCopyToReg(Chain, DL, RetValReg, Val, Glue);
+     Glue = Chain.getValue(1);
+ 
+diff --git a/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp b/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
+--- a/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
++++ b/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
+@@ -131,7 +131,10 @@
+   MachineRegisterInfo &MRI = MF.getRegInfo();
+   const auto &DL = F.getDataLayout();
+   auto &TLI = *getTLI<M68kTargetLowering>();
+-  if (TLI.usesHardFloatBoundary())
++  // This path emits a plain RTS and does not save/echo the sret pointer.
++  if (TLI.usesHardFloatBoundary() ||
++      (MF.getSubtarget<M68kSubtarget>().usesGNUSRet(F.getCallingConv()) &&
++       F.hasStructRetAttr()))
+     return false;
+ 
+   SmallVector<ArgInfo, 8> SplitArgs;
+@@ -202,7 +205,12 @@
+   auto &DL = F.getDataLayout();
+   const M68kTargetLowering &TLI = *getTLI<M68kTargetLowering>();
+   const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
+-  if (TLI.usesHardFloatBoundary())
++  // Use the same lowering as the callee, including its nest/tail checks.
++  if (TLI.usesHardFloatBoundary() ||
++      (STI.usesGNUSRet(Info.CallConv) &&
++       llvm::any_of(Info.OrigArgs, [](const ArgInfo &A) {
++         return !A.Flags.empty() && A.Flags.front().isSRet();
++       })))
+     return false;
+   const TargetInstrInfo &TII = *STI.getInstrInfo();
+   const M68kRegisterInfo *TRI = STI.getRegisterInfo();

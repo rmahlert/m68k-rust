@@ -1,0 +1,315 @@
+diff --git a/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp b/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
+index a6aebf5..579ba54 100644
+--- a/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
++++ b/llvm/lib/Target/M68k/GISel/M68kCallLowering.cpp
+@@ -103,6 +103,8 @@ bool M68kCallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
+   const Function &F = MF.getFunction();
+   MachineRegisterInfo &MRI = MF.getRegInfo();
+   const M68kTargetLowering &TLI = *getTLI<M68kTargetLowering>();
++  if (TLI.usesHardFloatBoundary())
++    return false; // Request SelectionDAG fallback rather than the soft ABI.
+   CCAssignFn *AssignFn =
+       TLI.getCCAssignFn(F.getCallingConv(), true, F.isVarArg());
+   auto &DL = F.getDataLayout();
+@@ -129,6 +131,8 @@ bool M68kCallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
+   MachineRegisterInfo &MRI = MF.getRegInfo();
+   const auto &DL = F.getDataLayout();
+   auto &TLI = *getTLI<M68kTargetLowering>();
++  if (TLI.usesHardFloatBoundary())
++    return false;
+ 
+   SmallVector<ArgInfo, 8> SplitArgs;
+   unsigned I = 0;
+@@ -198,6 +202,8 @@ bool M68kCallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
+   auto &DL = F.getDataLayout();
+   const M68kTargetLowering &TLI = *getTLI<M68kTargetLowering>();
+   const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
++  if (TLI.usesHardFloatBoundary())
++    return false;
+   const TargetInstrInfo &TII = *STI.getInstrInfo();
+   const M68kRegisterInfo *TRI = STI.getRegisterInfo();
+ 
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 8fafff3..307dfc6 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -255,11 +255,18 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+     return true;
+   }
+   case M68k::RET: {
++    auto EmitRTS = [&] {
++      auto Ret = BuildMI(MBB, MBBI, DL, TII->get(M68k::RTS));
++      // RET is variadic: the DAG's FP0 operand can be explicit rather
++      // than implicit. Keep it live through the final concrete RTS.
++      if (MBBI->readsRegister(M68k::FP0, nullptr))
++        Ret.addReg(M68k::FP0, RegState::Implicit);
++    };
+     if (MBB.getParent()->getFunction().getCallingConv() ==
+         CallingConv::M68k_INTR) {
+       BuildMI(MBB, MBBI, DL, TII->get(M68k::RTE));
+     } else if (int64_t StackAdj = MBBI->getOperand(0).getImm(); StackAdj == 0) {
+-      BuildMI(MBB, MBBI, DL, TII->get(M68k::RTS));
++      EmitRTS();
+     } else {
+       // Copy return address from stack to a free address(A0 or A1) register
+       // TODO check if pseudo expand uses free address register
+@@ -275,7 +282,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+           .addReg(M68k::A1);
+ 
+       // RTS
+-      BuildMI(MBB, MBBI, DL, TII->get(M68k::RTS));
++      EmitRTS();
+     }
+ 
+     // FIXME: Can rest of the operands be ignored, if there is any?
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index d167e7f..239110b 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -22,6 +22,7 @@
+ #include "MCTargetDesc/M68kMCAsmInfo.h"
+ 
+ #include "llvm/ADT/Statistic.h"
++#include "llvm/ADT/StringSwitch.h"
+ #include "llvm/CodeGen/CallingConvLower.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+@@ -45,6 +46,69 @@ using namespace llvm;
+ 
+ STATISTIC(NumTailCalls, "Number of tail calls");
+ 
++// Temporary opt-in for a stock Rust driver which passes FloatABI::Default.
++// Explicit Soft must always win. GNU/Linux target specs can instead select Hard.
++static cl::opt<bool> ValidateHardFloat("m68k-hard-float-boundary", cl::Hidden,
++                                      cl::init(false));
++
++bool M68kTargetLowering::usesHardFloatBoundary() const {
++  const Triple &TT = TM.getTargetTriple();
++  return TT.isOSLinux() && TT.isGNUEnvironment() &&
++         (TM.Options.FloatABIType == FloatABI::Hard ||
++          (TM.Options.FloatABIType == FloatABI::Default && ValidateHardFloat));
++}
++
++// libgcc's m68k _float.o / _double.o assembly entry points return integer
++// words even in the hard-float GNU/Linux ABI. C implementations of conversions
++// (e.g. fpgnulib.o:__floatsidf), libm, and ordinary calls do not. Apply the
++// same rule to definitions: compiler-rt/compiler_builtins may provide them.
++static bool hasDataRegLibcallResult(StringRef Name) {
++  return StringSwitch<bool>(Name)
++      .Cases({"__addsf3", "__subsf3", "__mulsf3", "__divsf3", "__negsf2"}, true)
++      .Cases({"__adddf3", "__subdf3", "__muldf3", "__divdf3", "__negdf2"}, true)
++      .Default(false);
++}
++
++static StringRef boundaryCalleeName(SDValue Callee) {
++  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
++    return G->getGlobal()->getName();
++  if (auto *S = dyn_cast<ExternalSymbolSDNode>(Callee))
++    return S->getSymbol();
++  return {}; // An ordinary indirect C call has the ABI of its prototype.
++}
++
++static unsigned fpReturnBytes(CallingConv::ID CC, const Type *Ty,
++                              StringRef Name) {
++  if (CC != CallingConv::C || !Ty || hasDataRegLibcallResult(Name))
++    return 0;
++  return Ty->isFloatTy() ? 4 : Ty->isDoubleTy() ? 8 : 0;
++}
++
++// Keep the DAG's legal data representation (one or two i32s). The bridge
++// uses a private frame object, not the outgoing argument area. Glue ties the
++// physical FP0 to its producer/consumer. In particular InstrEmitter follows
++// the glue through CALLSEQ_END to mark FP0 as a live definition of the CALL.
++// The FI is paired with its displacement for M68kRegisterInfo::eliminateFrameIndex.
++static SDValue moveBoundaryFP0(SelectionDAG &DAG, const SDLoc &DL,
++                               unsigned Bytes, bool ToMemory, int FI,
++                               SDValue Chain, SDValue Glue) {
++  bool Single = Bytes == 4;
++  unsigned Opc = ToMemory ? (Single ? M68k::FP0_STORE_S : M68k::FP0_STORE_D)
++                          : (Single ? M68k::FP0_LOAD_S : M68k::FP0_LOAD_D);
++  SmallVector<SDValue, 4> Ops = {DAG.getTargetConstant(0, DL, MVT::i16),
++                                 DAG.getTargetFrameIndex(FI, MVT::i32), Chain};
++  if (Glue)
++    Ops.push_back(Glue);
++  auto *N = DAG.getMachineNode(Opc, DL, DAG.getVTList(MVT::Other, MVT::Glue), Ops);
++  auto &MF = DAG.getMachineFunction();
++  auto *MMO = MF.getMachineMemOperand(MachinePointerInfo::getFixedStack(MF, FI),
++                                      ToMemory ? MachineMemOperand::MOStore
++                                               : MachineMemOperand::MOLoad,
++                                      Bytes, Align(2));
++  DAG.setNodeMemRefs(N, {MMO});
++  return SDValue(N, 0);
++}
++
+ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+                                        const M68kSubtarget &STI)
+     : TargetLowering(TM, STI), Subtarget(STI), TM(TM) {
+@@ -552,6 +616,22 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+   // FIXME Add tailcalls support
+ 
+   bool IsMustTail = CLI.CB && CLI.CB->isMustTailCall();
++  unsigned FPBytes = 0;
++  if (usesHardFloatBoundary()) {
++    // OrigRetTy survives softening of LLVM-generated libcalls. A tail jump
++    // bypasses both boundary moves, so compare actual return locations first.
++    const Function &F = MF.getFunction();
++    FPBytes = fpReturnBytes(CallConv, CLI.OrigRetTy, boundaryCalleeName(Callee));
++    unsigned CallerBytes =
++        fpReturnBytes(F.getCallingConv(), F.getReturnType(), F.getName());
++    if ((CallerBytes || FPBytes) && !Subtarget.atLeastM68881())
++      report_fatal_error("M68k hard-float boundary requires a 68881-class FPU");
++    if (CallerBytes != FPBytes) {
++      if (IsMustTail)
++        report_fatal_error("incompatible musttail M68k floating result ABI");
++      IsTailCall = false;
++    }
++  }
+   if (IsMustTail) {
+     // Force this to be a tail call.  The verifier rules are enough to ensure
+     // that we can lower this successfully without moving the return address
+@@ -881,6 +961,28 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+ 
+   // Handle result values, copying them out of physregs into vregs that we
+   // return.
++  if (FPBytes && !Ins.empty()) {
++    if (Ins.size() != FPBytes / 4 ||
++        llvm::any_of(Ins, [](const auto &A) { return A.VT != MVT::i32; }))
++      report_fatal_error("unexpected legalized M68k floating call result");
++    if (!CLI.IsReturnValueUsed) {
++      // Do not round an ignored FP0 into memory or raise a spurious exception.
++      InVals.append(Ins.size(), DAG.getUNDEF(MVT::i32));
++      return Chain;
++    }
++    SDValue Slot = DAG.CreateStackTemporary(TypeSize::getFixed(FPBytes), Align(2));
++    int FI = cast<FrameIndexSDNode>(Slot)->getIndex();
++    Chain = moveBoundaryFP0(DAG, DL, FPBytes, true, FI, Chain, InGlue);
++    for (unsigned I = 0; I != FPBytes; I += 4) {
++      SDValue Ptr = DAG.getObjectPtrOffset(DL, Slot, TypeSize::getFixed(I));
++      SDValue Word = DAG.getLoad(MVT::i32, DL, Chain, Ptr,
++                                 MachinePointerInfo::getFixedStack(MF, FI, I),
++                                 Align(2));
++      InVals.push_back(Word);
++      Chain = Word.getValue(1);
++    }
++    return Chain;
++  }
+   return LowerCallResult(Chain, InGlue, CallConv, IsVarArg, Ins, DL, DAG,
+                          InVals);
+ }
+@@ -1068,6 +1170,8 @@ bool M68kTargetLowering::CanLowerReturn(
+     CallingConv::ID CCID, MachineFunction &MF, bool IsVarArg,
+     const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &Context,
+     const Type *RetTy) const {
++  // Both scalar return ABIs accept the same legalized i32 part counts. Only
++  // the final physical transfer differs; neither ABI requires sret here.
+   SmallVector<CCValAssign, 16> RVLocs;
+   CCState CCInfo(CCID, IsVarArg, MF, RVLocs, Context);
+   return CCInfo.CheckReturn(Outs, RetCC_M68k);
+@@ -1083,6 +1187,29 @@ M68kTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CCID,
+   M68kMachineFunctionInfo *MFI = MF.getInfo<M68kMachineFunctionInfo>();
+ 
+   SmallVector<CCValAssign, 16> RVLocs;
++  const Function &F = MF.getFunction();
++  if (unsigned Bytes = usesHardFloatBoundary()
++                           ? fpReturnBytes(CCID, F.getReturnType(), F.getName())
++                           : 0) {
++    if (!Subtarget.atLeastM68881())
++      report_fatal_error("M68k hard-float boundary requires a 68881-class FPU");
++    if (OutVals.size() != Bytes / 4 ||
++        llvm::any_of(OutVals, [](SDValue V) { return V.getValueType() != MVT::i32; }))
++      report_fatal_error("unexpected legalized M68k floating return value");
++    SDValue Slot = DAG.CreateStackTemporary(TypeSize::getFixed(Bytes), Align(2));
++    int FI = cast<FrameIndexSDNode>(Slot)->getIndex();
++    // getCopyToParts provides the high word first on this big-endian target.
++    for (unsigned I = 0; I != Bytes; I += 4) {
++      SDValue Ptr = DAG.getObjectPtrOffset(DL, Slot, TypeSize::getFixed(I));
++      Chain = DAG.getStore(Chain, DL, OutVals[I / 4], Ptr,
++                           MachinePointerInfo::getFixedStack(MF, FI, I), Align(2));
++    }
++    Chain = moveBoundaryFP0(DAG, DL, Bytes, false, FI, Chain, SDValue());
++    SDValue Ops[] = {Chain,
++                     DAG.getTargetConstant(MFI->getBytesToPopOnReturn(), DL, MVT::i32),
++                     DAG.getRegister(M68k::FP0, MVT::i32), Chain.getValue(1)};
++    return DAG.getNode(M68kISD::RET, DL, MVT::Other, Ops);
++  }
+   CCState CCInfo(CCID, IsVarArg, MF, RVLocs, *DAG.getContext());
+   CCInfo.AnalyzeReturn(Outs, RetCC_M68k);
+ 
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index cbb5c92..bf4024d 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -47,6 +47,8 @@ class M68kTargetLowering : public TargetLowering {
+   const M68kTargetMachine &TM;
+ 
+ public:
++  bool usesHardFloatBoundary() const;
++
+   explicit M68kTargetLowering(const M68kTargetMachine &TM,
+                               const M68kSubtarget &STI);
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index b7b2d0a..786a867 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -743,6 +743,30 @@ def : Pat<(i8  (trunc i16:$src)),
+ // FMOVE
+ //===----------------------------------------------------------------------===//
+ 
++// Private scalar return bridge. FP0 is fixed by the ABI, not an allocatable
++// f32/f64 vreg. These real encodings use a normal (disp,frame-register) EA.
++// The extension word precedes the EA displacement.
++class MxBoundaryMove<string size, bit toMem, bits<16> extension>
++    : MxInst<(outs), (ins MxARID32:$slot),
++             !if(toMem, "fmove."#size#"\t%fp0, $slot",
++                        "fmove."#size#"\t$slot, %fp0")> {
++  MxEncMemOp Addr = MxEncAddrMode_p<"slot">;
++  let Inst = (ascend (descend 0b1111001000, Addr.EA),
++                     extension, Addr.Supplement);
++  let isCodeGenOnly = 1;
++  let Size = 6;
++  let Predicates = [AtLeastM68881];
++  let mayLoad = !not(toMem);
++  let mayStore = toMem;
++  let hasSideEffects = 0;
++  let Defs = !if(toMem, [FPS], [FP0, FPS]);
++  let Uses = !if(toMem, [FP0, FPC], []);
++}
++def FP0_LOAD_S  : MxBoundaryMove<"s", 0, 0x4400>;
++def FP0_STORE_S : MxBoundaryMove<"s", 1, 0x6400>;
++def FP0_LOAD_D  : MxBoundaryMove<"d", 0, 0x5400>;
++def FP0_STORE_D : MxBoundaryMove<"d", 1, 0x7400>;
++
+ let Defs = [FPS] in
+ class MxFMove<string size, dag outs, dag ins, list<dag> pattern,
+               string rounding = "">
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index b9f205c..fa5b2d7 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -26,6 +26,7 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
+ #define GET_REGINFO_TARGET_DESC
+@@ -204,6 +205,17 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+   if (BasePtr == StackPtr)
+     FIOffset += SPAdj;
+ 
++  switch (MI.getOpcode()) {
++  case M68k::FP0_LOAD_S:
++  case M68k::FP0_LOAD_D:
++  case M68k::FP0_STORE_S:
++  case M68k::FP0_STORE_D:
++    if (!isInt<16>(FIOffset + Imm) ||
++        ((MI.getOpcode() == M68k::FP0_LOAD_D ||
++          MI.getOpcode() == M68k::FP0_STORE_D) && !isInt<16>(FIOffset + Imm + 4)))
++      report_fatal_error("M68k FP0 boundary slot exceeds signed d16 frame range");
++    break;
++  }
+   Disp.ChangeToImmediate(FIOffset + Imm);
+   return false;
+ }

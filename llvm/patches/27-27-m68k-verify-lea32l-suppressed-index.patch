@@ -1,0 +1,21 @@
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -662,10 +662,16 @@ bool M68kInstrInfo::isPCRelRegisterOperandLegal(
+     const MachineOperand &MO) const {
+   assert(MO.isReg());
+ 
++  const MachineInstr *MI = MO.getParent();
++  // LEA32L's PC-relative memory operand expands to disp, index, scale.
++  // All three inherit OPERAND_PCREL. The static-large GOT selector uses
++  // NoRegister specifically in the XR16 index slot to set index suppression.
++  if (MI->getOpcode() == M68k::LEA32L)
++    return MO.getOperandNo() == 2 && MO.getReg() == M68k::NoRegister;
++
+   // Check whether this MO belongs to an instruction with addressing mode 'k',
+   // Refer to TargetInstrInfo.h for more information about this function.
+ 
+-  const MachineInstr *MI = MO.getParent();
+   const unsigned NameIndices = M68kInstrNameIndices[MI->getOpcode()];
+   StringRef InstrName(&M68kInstrNameData[NameIndices]);
+   const unsigned OperandNo = MO.getOperandNo();

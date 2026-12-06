@@ -1,0 +1,119 @@
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.td b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.td
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+@@ -30,24 +30,24 @@
+ }
+ 
+ multiclass MxDataRegister<int INDEX, string REG_NAME, list<string> ALTNAMES = []> {
+-  def "B"#NAME : MxReg<REG_NAME, INDEX, [], [], [INDEX], ALTNAMES>;
++  def "B"#NAME : MxReg<REG_NAME, INDEX, [], [], [INDEX, INDEX], ALTNAMES>;
+   def "W"#NAME
+     : MxReg<REG_NAME, INDEX,
+             [!cast<Register>("B"#NAME)], [MxSubRegIndex8Lo],
+-            [INDEX], ALTNAMES>;
++            [INDEX, INDEX], ALTNAMES>;
+   def NAME
+     : MxReg<REG_NAME, INDEX,
+             [!cast<Register>("W"#NAME)], [MxSubRegIndex16Lo],
+-            [INDEX], ALTNAMES>;
++            [INDEX, INDEX], ALTNAMES>;
+ }
+ 
+ multiclass MxAddressRegister<int INDEX, string REG_NAME, list<string> ALTNAMES = []> {
+   def "W"#NAME
+-    : MxReg<REG_NAME, INDEX, [], [], [!add(8,INDEX)], ALTNAMES>;
++    : MxReg<REG_NAME, INDEX, [], [], [!add(8,INDEX), !add(8,INDEX)], ALTNAMES>;
+   def NAME
+     : MxReg<REG_NAME, INDEX,
+             [!cast<Register>("W"#NAME)], [MxSubRegIndex16Lo],
+-            [!add(8,INDEX)], ALTNAMES>;
++            [!add(8,INDEX), !add(8,INDEX)], ALTNAMES>;
+ }
+ 
+ defm D0 : MxDataRegister<0, "d0">;
+@@ -71,7 +71,8 @@
+ // Floating Point Registers
+ class MxFPRegister<int INDEX, string REG_NAME, list<string> ALTNAMES = []>
+     : MxReg<REG_NAME, INDEX, /*SUBREGS=*/[], /*SUBIDX=*/[],
+-            /*DWREGS=*/[!add(18,INDEX)], ALTNAMES>;
++            /*DWREGS=*/[!add(18,INDEX),
++                        !if(!lt(INDEX,8), !add(16,INDEX), !add(18,INDEX))], ALTNAMES>;
+ 
+ foreach i = {0-7} in
+   def FP#i : MxFPRegister<i, "fp"#i>;
+@@ -89,7 +90,9 @@
+ def CCR : MxPseudoReg<"ccr">;
+ def SR  : MxPseudoReg<"sr", [CCR], [MxSubRegIndex8Lo]>;
+ 
+-def PC  : MxPseudoReg<"pc">;
++// Linux DWARF frame columns: D0-D7 0-7, A0-A7 8-15, FP0-FP7 16-23, PC 24.
++let DwarfNumbers = [-1, 24] in
++  def PC : MxPseudoReg<"pc">;
+ 
+ //===----------------------------------------------------------------------===//
+ // Register Classes
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -43,9 +43,10 @@
+ void M68kRegisterInfo::anchor() {}
+ 
+ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
+-    // FIXME x26 not sure it this the correct value, it expects RA, but M68k
+-    // passes IP anyway, how this works?
+-    : M68kGenRegisterInfo(M68k::A0, 0, 0, M68k::PC), Subtarget(ST) {
++    : M68kGenRegisterInfo(ST.getTargetTriple().isOSLinux() ? M68k::PC : M68k::A0,
++                          ST.getTargetTriple().isOSLinux(),
++                          ST.getTargetTriple().isOSLinux(), M68k::PC),
++      Subtarget(ST) {
+   StackPtr = M68k::SP;
+   FramePtr = M68k::A6;
+   GlobalBasePtr = M68k::A5;
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -68,7 +68,6 @@
+   /// entry to the function and which must be maintained by every function.
+   unsigned stackAlignment = 8;
+ 
+-  Triple TargetTriple;
+ 
+ public:
+   /// This constructor initializes the data members to match that
+@@ -97,9 +96,8 @@
+ 
+   bool useSmallSection() const { return UseSmallSection; }
+ 
+-  const Triple &getTargetTriple() const { return TargetTriple; }
+ 
+-  bool isTargetELF() const { return TargetTriple.isOSBinFormatELF(); }
++  bool isTargetELF() const { return getTargetTriple().isOSBinFormatELF(); }
+ 
+   /// Return true if the subtarget allows calls to immediate address.
+   bool isLegalToCallImmediateAddr() const;
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.cpp b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+--- a/llvm/lib/Target/M68k/M68kSubtarget.cpp
++++ b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+@@ -51,8 +51,7 @@
+                              const M68kTargetMachine &TM)
+     : M68kGenSubtargetInfo(TT, CPU, /*TuneCPU*/ CPU, FS), TM(TM),
+       InstrInfo(initializeSubtargetDependencies(CPU, TT, FS, TM)),
+-      FrameLowering(*this, this->getStackAlignment()), TLInfo(TM, *this),
+-      TargetTriple(TT) {
++      FrameLowering(*this, this->getStackAlignment()), TLInfo(TM, *this) {
+   TSInfo = std::make_unique<M68kSelectionDAGInfo>();
+ 
+   CallLoweringInfo.reset(new M68kCallLowering(*getTargetLowering()));
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+@@ -53,6 +53,8 @@
+ 
+ static MCRegisterInfo *createM68kMCRegisterInfo(const Triple &TT) {
+   MCRegisterInfo *X = new MCRegisterInfo();
+-  InitM68kMCRegisterInfo(X, llvm::M68k::A0, 0, 0, llvm::M68k::PC);
++  const bool LinuxCFI = TT.isOSLinux();
++  InitM68kMCRegisterInfo(X, LinuxCFI ? M68k::PC : M68k::A0,
++                         LinuxCFI, LinuxCFI, M68k::PC);
+   return X;
+ }

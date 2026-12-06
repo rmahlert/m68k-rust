@@ -1,0 +1,93 @@
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.h b/llvm/lib/Target/M68k/M68kCallingConv.h
+--- a/llvm/lib/Target/M68k/M68kCallingConv.h
++++ b/llvm/lib/Target/M68k/M68kCallingConv.h
+@@ -18,14 +18,19 @@
+ #include "MCTargetDesc/M68kMCTargetDesc.h"
+ 
+ #include "llvm/CodeGen/CallingConvLower.h"
++#include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/IR/CallingConv.h"
+ #include "llvm/IR/Function.h"
++#include <cstdint>
+ 
+ namespace llvm {
+ 
+ /// Custom state to propagate llvm type info to register CC assigner
+ struct M68kCCState : public CCState {
+   ArrayRef<Type *> ArgTypeList;
++  // Populated only during fixed SelectionDAG Fast formal assignment on the
++  // word-aligned GNU/Linux ABI. Calls and other analyses leave this empty.
++  ArrayRef<ISD::InputArg> IncomingFastFormals;
+ 
+   M68kCCState(ArrayRef<Type *> ArgTypes, CallingConv::ID CC, bool IsVarArg,
+               MachineFunction &MF, SmallVectorImpl<CCValAssign> &Locs,
+@@ -33,6 +38,40 @@
+       : CCState(CC, IsVarArg, MF, Locs, C), ArgTypeList(ArgTypes) {}
+ };
+ 
++// Called by CC_M68k_Fast only, after its normal register assignment declined.
++// Inspect the original IR argument, not just the legalized i32 piece: it may
++// instead be part of an aggregate, a pointer, or a promoted/split argument.
++inline bool isWordAlignedFastInput(unsigned ValNo, MVT ValVT, MVT LocVT,
++                                   CCValAssign::LocInfo Info, CCState &State) {
++  const auto &CC = static_cast<const M68kCCState &>(State);
++  if (ValNo >= CC.IncomingFastFormals.size() || ValVT != MVT::i32 ||
++      LocVT != MVT::i32 || Info != CCValAssign::Full)
++    return false;
++  const auto &In = CC.IncomingFastFormals[ValNo];
++  const auto &F = State.getMachineFunction().getFunction();
++  if (!In.isOrigArg() || In.getOrigArgIndex() >= F.arg_size() || In.PartOffset ||
++      In.ArgVT != MVT::i32 || !In.OrigTy || !In.OrigTy->isIntegerTy(32) ||
++      F.getArg(In.getOrigArgIndex())->getType() != In.OrigTy ||
++      F.getAttributes().hasParamAttrs(In.getOrigArgIndex()))
++    return false;
++  const auto &A = In.Flags;
++  if (A.isByVal() || A.isByRef() || A.isInAlloca() || A.isPreallocated() ||
++      A.isSExt() || A.isZExt() || A.isNoExt() || A.isInReg() || A.isSRet() ||
++      A.isNest() || A.isReturned() || A.isSplit() || A.isSplitEnd() ||
++      A.isInConsecutiveRegs() || A.isInConsecutiveRegsLast() || A.isPointer() ||
++      A.isVarArg() || A.isSwiftSelf() || A.isSwiftAsync() || A.isSwiftError() ||
++      A.isCFGuardTarget() || A.isHva() || A.isHvaStart() || A.isSecArgPass() ||
++      A.isCopyElisionCandidate() || A.getNonZeroMemAlign() > Align(2) ||
++      A.getNonZeroOrigAlign() > Align(2))
++    return false;
++
++  // This target state allocates positive offsets. Both rules return Cursor
++  // and end at Cursor+4. Reject nonaligned cursors and offsets outside the
++  // signed range used by LowerMemArgument, without modifying State.
++  uint64_t Cursor = State.getStackSize();
++  return Cursor % 4 == 0 && Cursor <= INT32_MAX - 4;
++}
++
+ /// NOTE this function is used to select registers for formal arguments and call
+ /// FIXME: Handling on pointer arguments is not complete
+ inline bool CC_M68k_Any_AssignToReg(unsigned &ValNo, MVT &ValVT, MVT &LocVT,
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.td b/llvm/lib/Target/M68k/M68kCallingConv.td
+--- a/llvm/lib/Target/M68k/M68kCallingConv.td
++++ b/llvm/lib/Target/M68k/M68kCallingConv.td
+@@ -81,6 +81,11 @@
+   /// too we have to use custom function.
+   CCIfType<[i32], CCCustom<"CC_M68k_Any_AssignToReg">>,
+ 
++  // Same size and relative offset as the common 4,4 rule, without promoting
++  // a caller-owned incoming word to a local stack alignment requirement.
++  CCIf<"isWordAlignedFastInput(ValNo, ValVT, LocVT, LocInfo, State)",
++       CCAssignToStack<4, 2>>,
++
+   /// Otherwise, same as everything else.
+   CCDelegateTo<CC_M68k_Common>
+ ]>;
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1053,7 +1053,10 @@
+   M68kCCState CCInfo(ArgTypes, CCID, IsVarArg, MF, ArgLocs, *DAG.getContext());
+ 
+   StructReturnType SR = getStructReturnType(Ins, Subtarget.usesGNUSRet(CCID));
++  if (CCID == CallingConv::Fast && !IsVarArg && Subtarget.usesWordAlignedCSlots())
++    CCInfo.IncomingFastFormals = Ins;
+   CCInfo.AnalyzeFormalArguments(Ins, CC_M68k);
++  CCInfo.IncomingFastFormals = {};
+ 
+   unsigned LastVal = ~0U;
+   SDValue ArgValue;

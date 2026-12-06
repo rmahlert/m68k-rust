@@ -1,0 +1,156 @@
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -18,13 +18,16 @@
+ #include "M68kMachineFunction.h"
+ #include "M68kSubtarget.h"
+ 
++#include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallSet.h"
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/ADT/bit.h"
+ #include "llvm/BinaryFormat/Dwarf.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineMemOperand.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+ #include "llvm/IR/DataLayout.h"
+@@ -36,6 +39,7 @@
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Target/TargetOptions.h"
++#include <iterator>
+ 
+ using namespace llvm;
+ 
+@@ -137,6 +141,116 @@
+     Offset -= TailCallReturnAddrDelta;
+ 
+   return StackOffset::getFixed(Offset);
++}
++
++// Fold an already allocated immediate-index store, not an address-mode DAG
++// guess. Failure leaves the original constant, LEA and indexed store intact.
++void M68kFrameLowering::processFunctionBeforeFrameIndicesReplaced(
++    MachineFunction &MF, RegScavenger *) const {
++  const auto &MFI = MF.getFrameInfo();
++  const auto &MRI = MF.getRegInfo();
++  const auto &F = MF.getFunction();
++  if (MF.size() != 1 || !MRI.tracksLiveness() || F.getSubprogram() ||
++      F.hasFnAttribute(Attribute::OptimizeNone) ||
++      F.getCallingConv() != CallingConv::C || F.hasFnAttribute(Attribute::Naked) ||
++      MF.shouldSplitStack() || MFI.hasCalls() || MFI.hasTailCall() ||
++      MFI.hasVarSizedObjects() || MFI.hasOpaqueSPAdjustment() ||
++      TRI->hasBasePointer(MF) || TRI->hasStackRealignment(MF) ||
++      MF.getInfo<M68kMachineFunctionInfo>()->getTCReturnAddrDelta() ||
++      MFI.getStackSize() > INT32_MAX || (hasFP(MF) && MFI.getStackSize() > 32768))
++    return;
++  auto &BB = MF.front();
++  // PEI starts with the block call-frame size and adjusts it inside call
++  // sequences. Only the ordinary zero-SPAdj protocol is handled here.
++  if (BB.getCallFrameSize() || !BB.isReturnBlock() || BB.isEHPad() ||
++      llvm::any_of(BB, [&](const MachineInstr &MI) {
++        return MI.isCall() || MI.isInlineAsm() || MI.isDebugInstr() ||
++               TII.isFrameInstr(MI) || MI.isBundled();
++      }))
++    return;
++
++  Register Frame = TRI->getFrameRegister(MF);
++  const BitVector Reserved = TRI->getReservedRegs(MF);
++  LiveRegUnits Live(*TRI);
++  Live.addLiveOuts(BB);
++  for (auto I = BB.end(); I != BB.begin();) {
++    MachineInstr &S = *--I;
++    auto Fold = [&]() {
++      if (S.getOpcode() != M68k::MOV32fi || S.getNumOperands() != 5 ||
++          I == BB.begin() || std::prev(I) == BB.begin())
++        return;
++      MachineInstr &A = *std::prev(I), &K = *std::prev(I, 2);
++      if (A.getOpcode() != M68k::LEA32p || K.getOpcode() != M68k::MOVI32ri ||
++          A.getNumOperands() != 3 || K.getNumOperands() != 3 ||
++          !A.getOperand(2).isFI() || !A.getOperand(1).isImm() ||
++          !K.getOperand(1).isImm() || !S.getOperand(0).isImm() ||
++          !S.getOperand(3).isImm() || A.getOperand(2).getTargetFlags() ||
++          A.getOperand(1).getTargetFlags() || K.getOperand(1).getTargetFlags() ||
++          S.getOperand(0).getTargetFlags() || S.getOperand(3).getTargetFlags())
++        return;
++      // Never discard an instruction with an attached location, label or
++      // special operand. Preserve the store itself (including all its MMOs).
++      for (const MachineInstr *MI : {&K, &A, &S})
++        if (MI->getFlags() || MI->peekDebugInstrNum() || MI->getDebugLoc() ||
++            MI->getPreInstrSymbol() || MI->getPostInstrSymbol() ||
++            MI->getPCSections() || MI->getHeapAllocMarker() || MI->getMMRAMetadata() ||
++            MI->getDeactivationSymbol() || MI->getCFIType())
++          return;
++      if (!K.memoperands_empty() || !A.memoperands_empty() || !S.hasOneMemOperand())
++        return;
++      const auto &Mem = **S.memoperands_begin();
++      if (!Mem.isStore() || Mem.isLoad() || Mem.isAtomic() || Mem.isVolatile() ||
++          Mem.getSize() != LocationSize::precise(4))
++        return;
++      auto PlainReg = [](const MachineOperand &MO, bool Def) {
++        return MO.isReg() && MO.getReg().isPhysical() && MO.isDef() == Def &&
++               !MO.isImplicit() && !MO.getSubReg() && !MO.isUndef() &&
++               !MO.isInternalRead() && !MO.isTied();
++      };
++      auto CCRDef = [](const MachineOperand &MO) {
++        return MO.isReg() && MO.isImplicit() && MO.isDef() &&
++               MO.getReg() == M68k::CCR;
++      };
++      if (!PlainReg(A.getOperand(0), true) || !PlainReg(K.getOperand(0), true) ||
++          !PlainReg(S.getOperand(1), false) || !PlainReg(S.getOperand(2), false) ||
++          !CCRDef(K.getOperand(2)) || !K.getOperand(2).isDead() ||
++          !CCRDef(S.getOperand(4)))
++        return;
++      Register Addr = A.getOperand(0).getReg(), Idx = K.getOperand(0).getReg();
++      if (!M68k::AR32RegClass.contains(Addr) || !M68k::DR32RegClass.contains(Idx) ||
++          Reserved.test(Addr.id()) || Reserved.test(Idx.id()) ||
++          S.getOperand(1).getReg() != Addr || S.getOperand(2).getReg() != Idx ||
++          !Live.available(Addr) || !Live.available(Idx))
++        return;
++
++      int FI = A.getOperand(2).getIndex();
++      if (FI < 0 || FI >= MFI.getObjectIndexEnd() || MFI.isDeadObjectIndex(FI) ||
++          MFI.getStackID(FI) != TargetStackID::Default || MFI.getObjectSize(FI) < 4)
++        return;
++      int64_t Raw = MFI.getObjectOffset(FI), L = A.getOperand(1).getImm(),
++              D = S.getOperand(0).getImm(), Index = K.getOperand(1).getImm();
++      if (!isInt<32>(Raw) || !isInt<16>(L) || !isInt<8>(D) || !isInt<32>(Index))
++        return;
++      // Wide signed arithmetic; bound the intermediates used in the ordinary
++      // getFrameIndexReference path as well as both final encoded addresses.
++      int64_t Origin = Raw - int64_t(getOffsetOfLocalArea());
++      int64_t Base = Origin + (hasFP(MF) ? int64_t(SlotSize) : int64_t(MFI.getStackSize()));
++      int64_t Addend = L + D + Index;
++      int64_t Dest = Base + Addend;
++      if (!isInt<32>(Origin) || !isInt<32>(Base) || !isInt<16>(Base + L) ||
++          !isInt<16>(Dest) || Addend < 0 || Addend > MFI.getObjectSize(FI) - 4)
++        return;
++
++      S.removeOperand(2);
++      S.setDesc(TII.get(M68k::MOV32pi));
++      S.getOperand(0).setImm(Dest);
++      S.getOperand(1).ChangeToRegister(Frame, /*isDef=*/false);
++      A.eraseFromParent();
++      K.eraseFromParent();
++    };
++    Fold();
++    Live.stepBackward(S);
++  }
+ }
+ 
+ /// Return a caller-saved register that isn't live
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.h
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.h
+@@ -83,6 +83,9 @@
+ 
+   /// Insert epilog code into the function.
+   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
++
++  void processFunctionBeforeFrameIndicesReplaced(MachineFunction &MF,
++                                                 RegScavenger *RS) const override;
+ 
+   /// This method determines which of the registers reported by
+   /// TargetRegisterInfo::getCalleeSavedRegs() should actually get saved.

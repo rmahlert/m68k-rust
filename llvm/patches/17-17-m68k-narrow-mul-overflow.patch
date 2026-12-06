@@ -1,0 +1,118 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1686,93 +1686,65 @@
+   SDValue RHS = N->getOperand(1);
+   SDLoc DL(Op);
+ 
+-  unsigned TruncOp = 0;
+-  auto PromoteMULO = [&](unsigned ExtOp) {
+-    // We don't have 8-bit multiplications, so promote i8 version of U/SMULO
+-    // to i16.
+-    // Ideally this should be done by legalizer but sadly there is no promotion
+-    // rule for U/SMULO at this moment.
+-    if (VT == MVT::i8) {
+-      LHS = DAG.getNode(ExtOp, DL, MVT::i16, LHS);
+-      RHS = DAG.getNode(ExtOp, DL, MVT::i16, RHS);
+-      VT = MVT::i16;
+-      TruncOp = ISD::TRUNCATE;
+-    }
+-  };
+-
+-  bool NoOverflow = false;
+   unsigned BaseOp = 0;
+   switch (Op.getOpcode()) {
+   default:
+     llvm_unreachable("Unknown ovf instruction!");
+   case ISD::SADDO:
+     BaseOp = M68kISD::ADD;
+     CC = M68k::COND_VS;
+     break;
+   case ISD::UADDO:
+     BaseOp = M68kISD::ADD;
+     CC = M68k::COND_CS;
+     break;
+   case ISD::SSUBO:
+     BaseOp = M68kISD::SUB;
+     CC = M68k::COND_VS;
+     break;
+   case ISD::USUBO:
+     BaseOp = M68kISD::SUB;
+     CC = M68k::COND_CS;
+     break;
+   case ISD::UMULO:
+-    PromoteMULO(ISD::ZERO_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::UMUL;
+-    CC = M68k::COND_VS;
+-    break;
+-  case ISD::SMULO:
+-    PromoteMULO(ISD::SIGN_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::SMUL;
++  case ISD::SMULO: {
++    bool Signed = Op.getOpcode() == ISD::SMULO;
++    if (VT == MVT::i8 || VT == MVT::i16) {
++      // The word multiply produces a full long result. Its hardware
++      // overflow flag does not describe truncation to the source width.
++      unsigned Ext = Signed ? ISD::SIGN_EXTEND : ISD::ZERO_EXTEND;
++      SDValue A = DAG.getNode(Ext, DL, MVT::i32, LHS);
++      SDValue B = DAG.getNode(Ext, DL, MVT::i32, RHS);
++      SDValue Full = DAG.getNode(ISD::MUL, DL, MVT::i32, A, B);
++      Result = DAG.getNode(ISD::TRUNCATE, DL, VT, Full);
++      SDValue Restored = DAG.getNode(Ext, DL, MVT::i32, Result);
++      CCR = DAG.getNode(M68kISD::CMP, DL, MVT::i8, Restored, Full);
++      CC = M68k::COND_NE;
++      return;
++    }
++    BaseOp = Signed ? M68kISD::SMUL : M68kISD::UMUL;
+     CC = M68k::COND_VS;
+     break;
+   }
+-
+-  SDVTList VTs;
+-  if (NoOverflow)
+-    VTs = DAG.getVTList(VT);
+-  else
+-    // Also sets CCR.
+-    VTs = DAG.getVTList(VT, MVT::i8);
++  }
+ 
++  SDVTList VTs = DAG.getVTList(VT, MVT::i8);
+   SDValue Arith = DAG.getNode(BaseOp, DL, VTs, LHS, RHS);
+   Result = Arith.getValue(0);
+-  if (TruncOp)
+-    // Right now the only place to truncate is from i16 to i8.
+-    Result = DAG.getNode(TruncOp, DL, MVT::i8, Arith);
+-
+-  if (NoOverflow)
+-    CCR = DAG.getConstant(0, DL, N->getValueType(1));
+-  else
+-    CCR = Arith.getValue(1);
++  CCR = Arith.getValue(1);
+ }
+ 
+ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
+   SDNode *N = Op.getNode();
+   SDLoc DL(Op);
+ 
+   // Lower the "add/sub/mul with overflow" instruction into a regular ins plus
+   // a "setcc" instruction that checks the overflow flag.
+   SDValue Result, CCR;
+   unsigned CC;
+   lowerOverflowArithmetic(Op, DAG, Result, CCR, CC);
+ 
+-  SDValue Overflow;
+-  if (isa<ConstantSDNode>(CCR)) {
+-    // It's likely a result of operations that will not overflow
+-    // hence no setcc is needed.
+-    Overflow = CCR;
+-  } else {
+-    // Generate a M68kISD::SETCC.
+-    Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
+-                           DAG.getConstant(CC, DL, MVT::i8), CCR);
+-  }
++  SDValue Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
++                                 DAG.getConstant(CC, DL, MVT::i8), CCR);
+ 
+   return DAG.getNode(ISD::MERGE_VALUES, DL, N->getVTList(), Result, Overflow);

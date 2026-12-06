@@ -1,0 +1,16 @@
+diff --git a/llvm/lib/TargetParser/TargetDataLayout.cpp b/llvm/lib/TargetParser/TargetDataLayout.cpp
+--- a/llvm/lib/TargetParser/TargetDataLayout.cpp
++++ b/llvm/lib/TargetParser/TargetDataLayout.cpp
+@@ -140,7 +140,11 @@
+   // long words are word aligned at minimum.
+   Ret += "-i8:8:8-i16:16:16-i32:16:32";
+ 
+-  // FIXME no floats at the moment
++  // The default classic GNU/Linux ABI requires only word alignment for
++  // these scalars. Keep preferred alignment and the old i128 alignment:
++  // without an explicit i128 entry it would inherit the new i64 ABI.
++  if (TT.isOSLinux() && TT.getEnvironment() == Triple::GNU)
++    Ret += "-i64:16:64-i128:32:64-f32:16:32-f64:16:64";
+ 
+   // The registers can hold 8, 16, 32 bits
+   Ret += "-n8:16:32";

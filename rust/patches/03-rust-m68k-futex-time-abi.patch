@@ -1,0 +1,39 @@
+--- a/library/std/src/sys/sync/futex/unix.rs
++++ b/library/std/src/sys/sync/futex/unix.rs
+@@ -41,6 +41,22 @@
+         .and_then(|d| Timespec::now(libc::CLOCK_MONOTONIC).checked_add_duration(&d))
+         .and_then(|t| t.to_timespec());
+ 
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    let (wait_nr, timespec) = cfg_select! {
++        all(target_arch = "m68k", target_os = "linux", target_env = "gnu") => (
++            // libc names the time64 syscall SYS_futex even with a 32-bit time_t.
++            // Both kernel ABIs take two signed words of the selected time width.
++            // In particular, do not pass GNU time64's padded long tv_nsec directly.
++            const { match (size_of::<libc::time_t>(), size_of::<libc::timespec>()) {
++                (4, 8) => libc::SYS_futex_time32,
++                (8, 16) => libc::SYS_futex,
++                _ => panic!("unexpected GNU m68k timespec layout"),
++            } },
++            timespec.map(|t| [t.tv_sec, t.tv_nsec as libc::time_t]),
++        ),
++        _ => (SYS_futex, timespec),
++    };
++
+     loop {
+         // No need to wait if the value already changed.
+         if futex.load(Relaxed) != expected {
+@@ -73,11 +89,11 @@
+                     // Use FUTEX_WAIT_BITSET rather than FUTEX_WAIT to be able to give an
+                     // absolute time rather than a relative time.
+                     libc::syscall(
+-                        SYS_futex,
++                        wait_nr,
+                         futex as *const Atomic<u32> as *const u32,
+                         libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                         expected,
+-                        timespec.as_ref().map_or(null(), |t| t as *const libc::timespec),
++                        timespec.as_ref().map_or(null(), crate::ptr::from_ref),
+                         null::<u32>(), // This argument is unused for FUTEX_WAIT_BITSET.
+                         !0u32, // A full bitmask, to make it behave like a regular FUTEX_WAIT.
+                     )

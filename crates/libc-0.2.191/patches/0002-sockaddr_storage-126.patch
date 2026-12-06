@@ -1,0 +1,18 @@
+diff --git a/src/unix/linux_like/mod.rs b/src/unix/linux_like/mod.rs
+--- a/src/unix/linux_like/mod.rs
++++ b/src/unix/linux_like/mod.rs
+@@ -213,7 +213,13 @@
+ 
+     pub struct sockaddr_storage {
+         pub ss_family: sa_family_t,
+-        #[cfg(target_pointer_width = "32")]
++        // glibc preserves the historical 126-byte Linux/m68k ABI (BZ #20111).
++        #[cfg(all(target_arch = "m68k", target_os = "linux", target_env = "gnu"))]
++        __ss_pad2: Padding<[u8; 126 - 2 - 4]>,
++        #[cfg(all(
++            target_pointer_width = "32",
++            not(all(target_arch = "m68k", target_os = "linux", target_env = "gnu"))
++        ))]
+         __ss_pad2: Padding<[u8; 128 - 2 - 4]>,
+         #[cfg(target_pointer_width = "64")]
+         __ss_pad2: Padding<[u8; 128 - 2 - 8]>,

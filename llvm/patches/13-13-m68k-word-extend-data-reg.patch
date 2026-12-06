@@ -1,0 +1,13 @@
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -619,7 +619,8 @@ foreach EXT = ["S", "Z"] in {
+ 
+     def MOV#EXT#Xd16d8  : MxPseudoMove_RR<MxType16d,  MxType8d>;
+     def MOV#EXT#Xd32d8  : MxPseudoMove_RR<MxType32d,  MxType8d>;
+-    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<MxType32r, MxType16r>;
++    // Post-RA expansion uses ANDI.L or EXT.L on the result; neither accepts An.
++    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<MxType32d, MxType16r>;
+ 
+     let mayLoad = 1 in {
+ 

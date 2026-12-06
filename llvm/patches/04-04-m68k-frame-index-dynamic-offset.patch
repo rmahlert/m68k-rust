@@ -1,0 +1,28 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -848,17 +848,18 @@
+     return false;
+   }
+ 
+-  // If this is a frame index, grab it
+-  if (getFrameIndexAddress(AM, SDLoc(N), Disp, Base)) {
+-    LLVM_DEBUG(dbgs() << "SUCCESS matched FI\n");
+-    return true;
+-  }
+-
++  // A displacement-only operand cannot represent an index, even when the
++  // base is a frame index. Let another pattern materialize the full address.
+   if (AM.hasIndexReg()) {
+     LLVM_DEBUG(dbgs() << "REJECT: Cannot match Index\n");
+     return false;
+   }
+ 
++  if (getFrameIndexAddress(AM, SDLoc(N), Disp, Base)) {
++    LLVM_DEBUG(dbgs() << "SUCCESS matched FI\n");
++    return true;
++  }
++
+   if (!AM.hasBaseReg()) {
+     LLVM_DEBUG(dbgs() << "REJECT: No Base reg\n");
+     return false;

@@ -1,0 +1,32 @@
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -652,6 +652,28 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+       emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
+   }
+ 
++  // PEI has assigned final frame offsets, but the frame indices are still
++  // present. The ordinary SP-based save is one displacement MOVEM, not a
++  // sequence of pushes. Its FI identifies the start of the whole transfer;
++  // the hardware mask, not the order of CSI entries, assigns individual slots.
++  if (NeedsDwarfCFI && !HasFP && !PushedRegs && MBBI != MBB.end() &&
++      MBBI->getFlag(MachineInstr::FrameSetup) &&
++      MBBI->getOpcode() == M68k::MOVM32pm && MBBI->getOperand(1).isFI()) {
++    int FI = MBBI->getOperand(1).getIndex();
++    int64_t Offset = MFI.getObjectOffset(FI) + MBBI->getOperand(0).getImm();
++    unsigned Mask = MBBI->getOperand(2).getImm();
++    auto AfterSave = std::next(MBBI);
++    for (unsigned Bit = 0; Mask; ++Bit, Mask >>= 1) {
++      if (!(Mask & 1))
++        continue;
++      MCRegister Reg = M68kII::getMaskedSpillRegister(Bit);
++      int DwarfReg = TRI->getDwarfRegNum(Reg, /*isEH=*/true);
++      BuildCFI(MBB, AfterSave, DL,
++               MCCFIInstruction::createOffset(nullptr, DwarfReg, Offset));
++      Offset += SlotSize;
++    }
++  }
++
+   // TODO Interrupt handlers
+   // M68k Interrupt handling function cannot assume anything about the
+   // direction flag (DF in CCR register). Clear this flag by creating "cld"

@@ -1,0 +1,13 @@
+--- a/library/vendor/libc-0.2.191/src/unix/mod.rs
++++ b/library/vendor/libc-0.2.191/src/unix/mod.rs
+@@ -254,7 +254,9 @@
+     }
+ 
+     #[exhaustive] // FIXME(exhaustive): review for 1.0
+-    #[repr(align(4))]
++    // glibc's union of u8/u16/u32 arrays has two-byte alignment on m68k.
++    #[cfg_attr(all(target_arch = "m68k", target_os = "linux", target_env = "gnu"), repr(align(2)))]
++    #[cfg_attr(not(all(target_arch = "m68k", target_os = "linux", target_env = "gnu")), repr(align(4)))]
+     pub struct in6_addr {
+         pub s6_addr: [u8; 16],
+     }

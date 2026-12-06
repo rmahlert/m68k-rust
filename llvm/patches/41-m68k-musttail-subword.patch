@@ -1,0 +1,33 @@
+diff -ruN a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -734,6 +734,12 @@
+   // Walk the register/memloc assignments, inserting copies/loads.  In the case
+   // of tail call optimization arguments are handle later.
+   const M68kRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
++  // The value of each argument after promotion to its location type. A
++  // guaranteed tail call stores its memory arguments again below, and must store
++  // these: M68k is big-endian, so an unpromoted i8/i16 stored at the slot address
++  // lands in the high-order bytes, while LowerMemArgument reads it from the end
++  // of the slot.
++  SmallVector<SDValue, 8> PromotedArgs(OutVals.begin(), OutVals.end());
+   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
+     ISD::ArgFlagsTy Flags = Outs[i].Flags;
+ 
+@@ -776,6 +782,7 @@
+     }
+     }
+ 
++    PromotedArgs[i] = Arg;
+     if (VA.isRegLoc()) {
+       RegsToPass.push_back(std::make_pair(VA.getLocReg(), Arg));
+     } else if (!IsSibcall && (!IsTailCall || IsByVal)) {
+@@ -824,7 +831,7 @@
+       if (VA.isRegLoc())
+         continue;
+       assert(VA.isMemLoc());
+-      SDValue Arg = OutVals[i];
++      SDValue Arg = PromotedArgs[i];
+       ISD::ArgFlagsTy Flags = Outs[i].Flags;
+       // Skip inalloca arguments.  They don't require any work.
+       if (Flags.isInAlloca())

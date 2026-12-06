@@ -1,0 +1,30 @@
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -3419,9 +3419,25 @@ def isDefaultLibcallArch : RuntimeLibcallPredicate<[{
+ 
+ 
+ def isArch64Bit : RuntimeLibcallPredicate<[{TT.isArch64Bit()}]>;
++// On GNU m68k, long double is 96-bit storage for extended precision, not
++// IEEE binary128. These operations have binary128 providers in the runtime
++// used by this port. Do not advertise the whole x86 GNU quadmath set.
++def isGNU68kQuadABI : RuntimeLibcallPredicate<[{
++  TT.getArch() == Triple::m68k && TT.isOSLinux() &&
++  TT.getEnvironment() == Triple::GNU
++}]>;
++def usesLegacyQuadNames : RuntimeLibcallPredicate<[{
++  !(TT.getArch() == Triple::m68k && TT.isOSLinux() &&
++    TT.getEnvironment() == Triple::GNU)
++}]>;
++defvar LegacyQuadSix =
++    (add fmal_f128, fmodl_f128, sqrtl_f128, ceill_f128, floorl_f128, truncl_f128);
+ def LegacyDefaultSystemLibrary
+     : SystemRuntimeLibrary<isDefaultLibcallArch,
+-      (add DefaultRuntimeLibcallImpls,
++      (add (sub DefaultRuntimeLibcallImpls, LegacyQuadSix),
++         LibcallImpls<LegacyQuadSix, usesLegacyQuadNames>,
++         LibcallImpls<(add fmaf128, fmodf128, sqrtf128, ceilf128,
++                           floorf128, truncf128), isGNU68kQuadABI>,
+          LibmHasSinCosF32, LibmHasSinCosF64, LibmHasSinCosF128,
+          exp10f, exp10, exp10l_f128,
+          __powisf2, __powidf2, __powitf2_f128,

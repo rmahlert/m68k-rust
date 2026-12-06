@@ -1,0 +1,32 @@
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.td b/llvm/lib/Target/M68k/M68kCallingConv.td
+--- a/llvm/lib/Target/M68k/M68kCallingConv.td
++++ b/llvm/lib/Target/M68k/M68kCallingConv.td
+@@ -59,6 +59,12 @@ def CC_M68k_Common : CallingConv<[
+   /// Handles byval parameters.
+   CCIfByVal<CCPassByVal<4, 4>>,
+ 
++  // Preserve four-byte slots without promising four-byte absolute alignment.
++  // AllocateStack also propagates its alignment to the function's local frame.
++  CCIfCC<"CallingConv::C",
++         CCIfSubtarget<"usesWordAlignedCSlots()",
++                       CCIfType<[i32], CCAssignToStack<4, 2>>>>,
++
+   /// Integer values get stored in stack slots that are 4 bytes in
+   /// size and 4-byte aligned.
+   CCIfType<[i32],  CCAssignToStack<4, 4>>
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -135,6 +135,12 @@ public:
+   Align getStackAlignment() const {
+     return Align(getTargetTriple().isOSLinux() ? 2 : 8);
+   }
++  bool usesWordAlignedCSlots() const {
++    const Triple &TT = getTargetTriple();
++    return TT.isOSLinux() &&
++           (TT.getEnvironment() == Triple::GNU ||
++            TT.getEnvironment() == Triple::UnknownEnvironment);
++  }
+ 
+   /// getSlotSize - Stack slot size in bytes.
+   unsigned getSlotSize() const { return 4; }

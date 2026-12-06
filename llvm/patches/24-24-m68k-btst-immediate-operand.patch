@@ -1,0 +1,26 @@
+diff --git a/llvm/lib/Target/M68k/M68kInstrBits.td b/llvm/lib/Target/M68k/M68kInstrBits.td
+--- a/llvm/lib/Target/M68k/M68kInstrBits.td
++++ b/llvm/lib/Target/M68k/M68kInstrBits.td
+@@ -131,10 +131,12 @@ defm BTST : MxBIT<"btst", 0b100, 0b000>;
+ // Codegen patterns
+ 
++// Emit the matched bit number as a target constant. An ordinary DAG constant
++// can otherwise be selected into a register even for the immediate opcode.
+ multiclass MxBITPatR<MxInst INSTd, MxInst INSTi, SDNode NODE> {
+ def : Pat<(NODE MxType32d.VT:$dst, MxType32d.VT:$bitno),
+           (INSTd MxType32d.ROp:$dst, MxType32d.ROp:$bitno)>;
+ def : Pat<(NODE MxType32d.VT:$dst, MxType32d.IPat:$bitno),
+-          (INSTi MxType32d.ROp:$dst, MxType32d.IOp:$bitno)>;
++          (INSTi MxType32d.ROp:$dst, imm:$bitno)>;
+ }
+ 
+ defm : MxBITPatR<BTST32dd, BTST32di, MxBtst>;
+@@ -144,7 +146,7 @@ multiclass MxBITPatM<MxInst INSTd, MxInst INSTi, SDNode NODE, MxType TYPE,
+ def : Pat<(NODE (TYPE.Load MEMPat:$dst), TYPE.VT:$bitno),
+           (INSTd MEMOpd:$dst, TYPE.ROp:$bitno)>;
+ def : Pat<(NODE (TYPE.Load MEMPat:$dst), TYPE.IPat:$bitno),
+-          (INSTi MEMOpd:$dst, TYPE.IOp:$bitno)>;
++          (INSTi MEMOpd:$dst, imm:$bitno)>;
+ }
+ 
+ defm : MxBITPatM<BTST8qd, BTST8qi, MxBtst,

@@ -1,0 +1,24 @@
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -817,6 +817,20 @@ bool M68kDAGToDAGISel::SelectARID(SDNode *Parent, SDValue N, SDValue &Disp,
+   LLVM_DEBUG(dbgs() << "Selecting AddrType::ARID: ");
+   M68kISelAddressMode AM(M68kISelAddressMode::AddrType::ARID);
+ 
++  // A PC-relative symbol can be used to compute an address, but it
++  // cannot be the destination addressing mode of a store. Keep the
++  // wrapper as an address-register operand and fold only the field
++  // displacement into the store. The wrapper itself selects an LEA.
++  if (Parent && isa<StoreSDNode>(Parent) && N.getOpcode() == ISD::ADD &&
++      N.getOperand(0).getOpcode() == M68kISD::WrapperPC) {
++    if (auto *C = dyn_cast<ConstantSDNode>(N.getOperand(1))) {
++      if (isInt<16>(C->getSExtValue())) {
++        Base = N.getOperand(0);
++        Disp = getI16Imm(C->getSExtValue(), SDLoc(N));
++        return true;
++      }
++    }
++  }
+   if (!matchAddress(N, AM))
+     return false;
+ 
